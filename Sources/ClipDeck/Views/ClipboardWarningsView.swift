@@ -19,6 +19,7 @@ struct ClipboardWarningsView: View {
                         systemImage: "keyboard.badge.exclamationmark",
                         isCompact: isCompact,
                         actionTitle: L10n.string("重试"),
+                        actionHint: L10n.string("再次尝试启用全局快捷键"),
                         action: onRetryHotKey,
                         showsShortcutSettings: true,
                         beforeOpeningSettings: beforeOpeningSettings
@@ -29,7 +30,9 @@ struct ClipboardWarningsView: View {
                     WarningBanner(
                         message: accessStatus,
                         systemImage: "lock.trianglebadge.exclamationmark",
-                        isCompact: isCompact
+                        isCompact: isCompact,
+                        actionTitle: L10n.string("打开系统设置"),
+                        action: { PasteboardAccess.openSettings() }
                     )
                 }
 
@@ -67,34 +70,31 @@ private struct WarningBanner: View {
     let systemImage: String
     let isCompact: Bool
     var actionTitle: String?
+    var actionHint: String?
     var action: (() -> Void)?
     var showsShortcutSettings = false
     var beforeOpeningSettings: () -> Void = {}
 
+    private var hasActions: Bool {
+        (actionTitle != nil && action != nil) || showsShortcutSettings
+    }
+
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: systemImage)
-                .foregroundStyle(.orange)
-                .accessibilityHidden(true)
+        Group {
+            if isCompact && hasActions {
+                VStack(alignment: .leading, spacing: 6) {
+                    messageHeader
 
-            Text(message)
-                .font(.caption)
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            if let actionTitle, let action {
-                Button(actionTitle, action: action)
-                    .controlSize(.small)
-                    .accessibilityHint(L10n.string("再次尝试启用全局快捷键"))
-            }
-            if showsShortcutSettings {
-                AppSettingsButton(
-                    title: L10n.string("更换快捷键…"),
-                    systemImage: nil,
-                    beforeOpen: beforeOpeningSettings
-                )
-                .controlSize(.small)
+                    HStack(spacing: 8) {
+                        actionButtons
+                    }
+                    .padding(.leading, 22)
+                }
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    messageHeader
+                    actionButtons
+                }
             }
         }
         .padding(.horizontal, isCompact ? 8 : 10)
@@ -105,5 +105,42 @@ private struct WarningBanner: View {
                 .stroke(.orange.opacity(0.22), lineWidth: 1)
         }
         .accessibilityElement(children: .contain)
+    }
+
+    @ViewBuilder
+    private var messageHeader: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: systemImage)
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private var actionButtons: some View {
+        if let actionTitle, let action {
+            if let actionHint {
+                Button(actionTitle, action: action)
+                    .controlSize(.small)
+                    .accessibilityHint(actionHint)
+            } else {
+                Button(actionTitle, action: action)
+                    .controlSize(.small)
+            }
+        }
+        if showsShortcutSettings {
+            AppSettingsButton(
+                title: L10n.string("更换快捷键…"),
+                systemImage: nil,
+                beforeOpen: beforeOpeningSettings
+            )
+            .controlSize(.small)
+        }
     }
 }

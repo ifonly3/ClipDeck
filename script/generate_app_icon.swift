@@ -83,21 +83,20 @@ func makeIconPNG(pixelSize: Int) throws -> Data {
         xRadius: 214,
         yRadius: 214
     )
+    context.saveGState()
     let shadow = NSShadow()
     shadow.shadowColor = NSColor.black.withAlphaComponent(0.24)
-    shadow.shadowBlurRadius = 36
-    shadow.shadowOffset = NSSize(width: 0, height: -18)
+    shadow.shadowBlurRadius = 36 * scale
+    shadow.shadowOffset = NSSize(width: 0, height: -18 * scale)
     shadow.set()
+    context.beginTransparencyLayer(auxiliaryInfo: nil)
     let gradient = NSGradient(colors: [
         NSColor(calibratedRed: 0.19, green: 0.50, blue: 0.98, alpha: 1),
         NSColor(calibratedRed: 0.38, green: 0.24, blue: 0.88, alpha: 1)
     ])
     gradient?.draw(in: tile, angle: -55)
-
-    NSGraphicsContext.restoreGraphicsState()
-    NSGraphicsContext.saveGraphicsState()
-    NSGraphicsContext.current = graphicsContext
-    context.scaleBy(x: scale, y: scale)
+    context.endTransparencyLayer()
+    context.restoreGState()
 
     let backSheet = NSBezierPath(
         roundedRect: NSRect(x: 274, y: 246, width: 520, height: 570),

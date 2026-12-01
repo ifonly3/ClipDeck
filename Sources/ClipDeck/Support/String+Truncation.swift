@@ -6,14 +6,16 @@ extension String {
             return ""
         }
 
-        guard count > maximumLength else {
+        guard let limitIndex = index(startIndex, offsetBy: maximumLength, limitedBy: endIndex),
+              limitIndex < endIndex else {
             return self
         }
 
         guard maximumLength > 1 else {
-            return String(prefix(maximumLength))
+            return String(self[..<limitIndex])
         }
 
-        return String(prefix(maximumLength - 1)) + "…"
+        let truncationIndex = index(before: limitIndex)
+        return String(self[..<truncationIndex]) + "…"
     }
 }

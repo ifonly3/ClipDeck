@@ -9,6 +9,7 @@ func fileAndFolderURLsAreCapturedAsOneHistoryItem() throws {
     let fixture = try FileFixture()
     defer { fixture.remove() }
     let pasteboard = fileTestPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try fileTestDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
@@ -16,7 +17,8 @@ func fileAndFolderURLsAreCapturedAsOneHistoryItem() throws {
         startsMonitoring: false,
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
-        monitoringDefaultsKey: "monitoring"
+        monitoringDefaultsKey: "monitoring",
+        frontmostApplicationIdentifier: { nil }
     )
 
     pasteboard.clearContents()
@@ -39,6 +41,7 @@ func fileURLsWinOverAuxiliaryImageRepresentations() async throws {
     let fixture = try FileFixture()
     defer { fixture.remove() }
     let pasteboard = fileTestPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try fileTestDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
@@ -46,7 +49,8 @@ func fileURLsWinOverAuxiliaryImageRepresentations() async throws {
         startsMonitoring: false,
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
-        monitoringDefaultsKey: "monitoring"
+        monitoringDefaultsKey: "monitoring",
+        frontmostApplicationIdentifier: { nil }
     )
     let pasteboardItem = NSPasteboardItem()
     #expect(pasteboardItem.setString(
@@ -73,6 +77,7 @@ func independentTextAndFileItemsAreBothCaptured() throws {
     let fixture = try FileFixture()
     defer { fixture.remove() }
     let pasteboard = fileTestPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try fileTestDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
@@ -80,7 +85,8 @@ func independentTextAndFileItemsAreBothCaptured() throws {
         startsMonitoring: false,
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
-        monitoringDefaultsKey: "monitoring"
+        monitoringDefaultsKey: "monitoring",
+        frontmostApplicationIdentifier: { nil }
     )
     let textItem = NSPasteboardItem()
     #expect(textItem.setString("Independent text", forType: .string))
@@ -104,6 +110,7 @@ func independentTextAndFileItemsAreBothCaptured() throws {
 @Test @MainActor
 func blankTextItemDoesNotHideALaterValidImageItem() async throws {
     let pasteboard = fileTestPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try fileTestDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
@@ -111,7 +118,8 @@ func blankTextItemDoesNotHideALaterValidImageItem() async throws {
         startsMonitoring: false,
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
-        monitoringDefaultsKey: "monitoring"
+        monitoringDefaultsKey: "monitoring",
+        frontmostApplicationIdentifier: { nil }
     )
     let blankItem = NSPasteboardItem()
     #expect(blankItem.setString("   ", forType: .string))
@@ -131,6 +139,7 @@ func blankTextItemDoesNotHideALaterValidImageItem() async throws {
 @Test @MainActor
 func oneUnreadableItemKeepsTheWholePasteboardBatchRetryable() throws {
     let pasteboard = fileTestPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try fileTestDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
@@ -139,7 +148,8 @@ func oneUnreadableItemKeepsTheWholePasteboardBatchRetryable() throws {
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
         monitoringDefaultsKey: "monitoring",
-        configuration: .init(maximumReadRetryAttempts: 3)
+        configuration: .init(maximumReadRetryAttempts: 3),
+        frontmostApplicationIdentifier: { nil }
     )
     let unreadableFileItem = NSPasteboardItem()
     let unavailableProvider = UnavailablePasteboardDataProvider()
@@ -177,6 +187,7 @@ func unreadableFilePreventsAPartialMultiFileHistoryItem() throws {
     let fixture = try FileFixture()
     defer { fixture.remove() }
     let pasteboard = fileTestPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try fileTestDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
@@ -184,7 +195,8 @@ func unreadableFilePreventsAPartialMultiFileHistoryItem() throws {
         startsMonitoring: false,
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
-        monitoringDefaultsKey: "monitoring"
+        monitoringDefaultsKey: "monitoring",
+        frontmostApplicationIdentifier: { nil }
     )
     let unreadableFileItem = NSPasteboardItem()
     let unavailableProvider = UnavailablePasteboardDataProvider()
@@ -208,6 +220,7 @@ func unreadableFilePreventsAPartialMultiFileHistoryItem() throws {
 @Test @MainActor
 func retryingABatchDoesNotQueueTheSameImageAgain() async throws {
     let pasteboard = fileTestPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try fileTestDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let thumbnailData = try fileTestImageData(type: .png)
@@ -219,7 +232,8 @@ func retryingABatchDoesNotQueueTheSameImageAgain() async throws {
         userDefaults: defaults.defaults,
         monitoringDefaultsKey: "monitoring",
         imageProcessor: processor,
-        configuration: .init(maximumReadRetryAttempts: 3)
+        configuration: .init(maximumReadRetryAttempts: 3),
+        frontmostApplicationIdentifier: { nil }
     )
     let unreadableFileItem = NSPasteboardItem()
     let unavailableProvider = UnavailablePasteboardDataProvider()
@@ -251,6 +265,7 @@ func retryingABatchDoesNotQueueTheSameImageAgain() async throws {
 @Test @MainActor
 func retryingTheSameBatchDoesNotHideItsPendingImageFailure() async throws {
     let pasteboard = fileTestPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try fileTestDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let processor = GatedFailureImageProcessor()
@@ -261,7 +276,8 @@ func retryingTheSameBatchDoesNotHideItsPendingImageFailure() async throws {
         userDefaults: defaults.defaults,
         monitoringDefaultsKey: "monitoring",
         imageProcessor: processor,
-        configuration: .init(maximumReadRetryAttempts: 3)
+        configuration: .init(maximumReadRetryAttempts: 3),
+        frontmostApplicationIdentifier: { nil }
     )
     let unreadableFileItem = NSPasteboardItem()
     let unavailableProvider = UnavailablePasteboardDataProvider()
@@ -285,6 +301,7 @@ func retryingTheSameBatchDoesNotHideItsPendingImageFailure() async throws {
 @Test @MainActor
 func successfulImageInTheSameBatchDoesNotHideAnotherImageFailure() async throws {
     let pasteboard = fileTestPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try fileTestDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let processor = FailureBeforeSuccessImageProcessor(
@@ -296,7 +313,8 @@ func successfulImageInTheSameBatchDoesNotHideAnotherImageFailure() async throws 
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
         monitoringDefaultsKey: "monitoring",
-        imageProcessor: processor
+        imageProcessor: processor,
+        frontmostApplicationIdentifier: { nil }
     )
     let failingItem = NSPasteboardItem()
     #expect(failingItem.setData(Data([1]), forType: .png))
@@ -317,6 +335,7 @@ func copyingFilesWritesSeparateFileURLPasteboardItems() throws {
     let fixture = try FileFixture()
     defer { fixture.remove() }
     let pasteboard = fileTestPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try fileTestDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
@@ -324,7 +343,8 @@ func copyingFilesWritesSeparateFileURLPasteboardItems() throws {
         startsMonitoring: false,
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
-        monitoringDefaultsKey: "monitoring"
+        monitoringDefaultsKey: "monitoring",
+        frontmostApplicationIdentifier: { nil }
     )
 
     pasteboard.clearContents()
@@ -352,6 +372,7 @@ func missingFileDoesNotClearCurrentPasteboard() throws {
     let fixture = try FileFixture()
     defer { fixture.remove() }
     let pasteboard = fileTestPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try fileTestDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
@@ -359,7 +380,8 @@ func missingFileDoesNotClearCurrentPasteboard() throws {
         startsMonitoring: false,
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
-        monitoringDefaultsKey: "monitoring"
+        monitoringDefaultsKey: "monitoring",
+        frontmostApplicationIdentifier: { nil }
     )
 
     pasteboard.clearContents()
@@ -392,6 +414,7 @@ func fileGroupsDeduplicateRegardlessOfSelectionOrder() throws {
 @Test @MainActor
 func corruptPNGFallsBackToValidTIFF() async throws {
     let pasteboard = fileTestPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try fileTestDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
@@ -399,7 +422,8 @@ func corruptPNGFallsBackToValidTIFF() async throws {
         startsMonitoring: false,
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
-        monitoringDefaultsKey: "monitoring"
+        monitoringDefaultsKey: "monitoring",
+        frontmostApplicationIdentifier: { nil }
     )
 
     pasteboard.clearContents()
@@ -418,6 +442,7 @@ func corruptPNGFallsBackToValidTIFF() async throws {
 @Test @MainActor
 func validThirdCandidateIsNotReplacedByTIFF() async throws {
     let pasteboard = fileTestPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try fileTestDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
@@ -426,7 +451,8 @@ func validThirdCandidateIsNotReplacedByTIFF() async throws {
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
         monitoringDefaultsKey: "monitoring",
-        configuration: .init(maximumSnapshotCandidateCount: 3)
+        configuration: .init(maximumSnapshotCandidateCount: 3),
+        frontmostApplicationIdentifier: { nil }
     )
     let jpegType = NSPasteboard.PasteboardType(UTType.jpeg.identifier)
     let heicType = NSPasteboard.PasteboardType(UTType.heic.identifier)
@@ -446,6 +472,7 @@ func validThirdCandidateIsNotReplacedByTIFF() async throws {
 @Test @MainActor
 func tiffFallbackGetsAnExtraSlotBeyondTheCandidateLimit() async throws {
     let pasteboard = fileTestPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try fileTestDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
@@ -454,7 +481,8 @@ func tiffFallbackGetsAnExtraSlotBeyondTheCandidateLimit() async throws {
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
         monitoringDefaultsKey: "monitoring",
-        configuration: .init(maximumSnapshotCandidateCount: 1)
+        configuration: .init(maximumSnapshotCandidateCount: 1),
+        frontmostApplicationIdentifier: { nil }
     )
     let jpegType = NSPasteboard.PasteboardType(UTType.jpeg.identifier)
 
@@ -472,6 +500,7 @@ func tiffFallbackGetsAnExtraSlotBeyondTheCandidateLimit() async throws {
 @Test @MainActor
 func oversizedPrimaryImageFallsBackToALaterValidRepresentation() async throws {
     let pasteboard = fileTestPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try fileTestDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
@@ -479,7 +508,8 @@ func oversizedPrimaryImageFallsBackToALaterValidRepresentation() async throws {
         startsMonitoring: false,
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
-        monitoringDefaultsKey: "monitoring"
+        monitoringDefaultsKey: "monitoring",
+        frontmostApplicationIdentifier: { nil }
     )
     var oversizedPNG = try fileTestImageData(type: .png)
     oversizedPNG.append(Data(
@@ -501,6 +531,7 @@ func oversizedPrimaryImageFallsBackToALaterValidRepresentation() async throws {
 @Test @MainActor
 func imageSnapshotByteLimitRejectsTheEventBeforeQueueing() throws {
     let pasteboard = fileTestPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try fileTestDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
@@ -509,7 +540,8 @@ func imageSnapshotByteLimitRejectsTheEventBeforeQueueing() throws {
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
         monitoringDefaultsKey: "monitoring",
-        configuration: .init(maximumImageSnapshotBytes: 2)
+        configuration: .init(maximumImageSnapshotBytes: 2),
+        frontmostApplicationIdentifier: { nil }
     )
 
     pasteboard.clearContents()
@@ -523,6 +555,7 @@ func imageSnapshotByteLimitRejectsTheEventBeforeQueueing() throws {
 @Test @MainActor
 func unreadableImageFallsBackToItsTextRepresentation() async throws {
     let pasteboard = fileTestPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try fileTestDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
@@ -530,7 +563,8 @@ func unreadableImageFallsBackToItsTextRepresentation() async throws {
         startsMonitoring: false,
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
-        monitoringDefaultsKey: "monitoring"
+        monitoringDefaultsKey: "monitoring",
+        frontmostApplicationIdentifier: { nil }
     )
 
     pasteboard.clearContents()
@@ -547,6 +581,7 @@ func unreadableImageFallsBackToItsTextRepresentation() async throws {
 @Test @MainActor
 func copiedJPEGAlsoPublishesPNGCompatibilityData() async throws {
     let pasteboard = fileTestPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try fileTestDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
@@ -554,7 +589,8 @@ func copiedJPEGAlsoPublishesPNGCompatibilityData() async throws {
         startsMonitoring: false,
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
-        monitoringDefaultsKey: "monitoring"
+        monitoringDefaultsKey: "monitoring",
+        frontmostApplicationIdentifier: { nil }
     )
     let jpegType = NSPasteboard.PasteboardType(UTType.jpeg.identifier)
 
@@ -667,6 +703,7 @@ private actor CountingGatedImageProcessor: ImageProcessing {
     private let thumbnailData: Data
     private var continuation: CheckedContinuation<Void, Never>?
     private var callCount = 0
+    private var isReleased = false
 
     init(thumbnailData: Data) {
         self.thumbnailData = thumbnailData
@@ -674,7 +711,7 @@ private actor CountingGatedImageProcessor: ImageProcessing {
 
     func process(_ candidate: ImageProcessingCandidate) async -> ImageProcessingOutcome {
         callCount += 1
-        if callCount == 1 {
+        if callCount == 1, !isReleased {
             await withCheckedContinuation { continuation in
                 self.continuation = continuation
             }
@@ -692,12 +729,18 @@ private actor CountingGatedImageProcessor: ImageProcessing {
     }
 
     func waitUntilStarted() async {
+        let deadline: ContinuousClock.Instant = .now + .seconds(5)
         while callCount == 0 || continuation == nil {
+            if ContinuousClock.Instant.now >= deadline {
+                #expect(Bool(false), "Timed out waiting for image processor")
+                break
+            }
             await Task.yield()
         }
     }
 
     func release() {
+        isReleased = true
         let continuation = continuation
         self.continuation = nil
         continuation?.resume()
@@ -722,7 +765,12 @@ private actor FailureBeforeSuccessImageProcessor: ImageProcessing {
             return .failure(.invalidFormat)
         }
 
+        let deadline: ContinuousClock.Instant = .now + .seconds(5)
         while !hasFailed {
+            if ContinuousClock.Instant.now >= deadline {
+                #expect(Bool(false), "Timed out waiting for image processor")
+                break
+            }
             await Task.yield()
         }
         return .success(
@@ -741,22 +789,31 @@ private actor FailureBeforeSuccessImageProcessor: ImageProcessing {
 private actor GatedFailureImageProcessor: ImageProcessing {
     private var continuation: CheckedContinuation<Void, Never>?
     private var hasStarted = false
+    private var isReleased = false
 
     func process(_ candidate: ImageProcessingCandidate) async -> ImageProcessingOutcome {
         hasStarted = true
-        await withCheckedContinuation { continuation in
-            self.continuation = continuation
+        if !isReleased {
+            await withCheckedContinuation { continuation in
+                self.continuation = continuation
+            }
         }
         return .failure(.invalidFormat)
     }
 
     func waitUntilStarted() async {
+        let deadline: ContinuousClock.Instant = .now + .seconds(5)
         while !hasStarted || continuation == nil {
+            if ContinuousClock.Instant.now >= deadline {
+                #expect(Bool(false), "Timed out waiting for image processor")
+                break
+            }
             await Task.yield()
         }
     }
 
     func release() {
+        isReleased = true
         let continuation = continuation
         self.continuation = nil
         continuation?.resume()

@@ -35,7 +35,7 @@ case "$MODE" in
   --verify|verify)
     open_app
     sleep 1
-    /usr/bin/pgrep -x "$APP_NAME" >/dev/null
+    /usr/bin/pgrep -u "$(id -u)" -x "$APP_NAME" >/dev/null
     ;;
   *)
     echo "usage: $0 [run|--debug|--logs|--telemetry|--verify]" >&2

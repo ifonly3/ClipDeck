@@ -12,24 +12,30 @@ func monitoringPreferenceSurvivesStoreRecreation() throws {
     let key = "monitoring"
     defaults.set(true, forKey: key)
 
+    let firstPasteboard = isolatedPasteboard()
+    defer { firstPasteboard.releaseGlobally() }
     let firstStore = ClipboardStore(
-        pasteboard: isolatedPasteboard(),
+        pasteboard: firstPasteboard,
         startsMonitoring: false,
         performsLegacyCleanup: false,
         userDefaults: defaults,
-        monitoringDefaultsKey: key
+        monitoringDefaultsKey: key,
+        frontmostApplicationIdentifier: { nil }
     )
     #expect(firstStore.isMonitoring)
 
     firstStore.isMonitoring = false
     #expect(!defaults.bool(forKey: key))
 
+    let recreatedPasteboard = isolatedPasteboard()
+    defer { recreatedPasteboard.releaseGlobally() }
     let recreatedStore = ClipboardStore(
-        pasteboard: isolatedPasteboard(),
+        pasteboard: recreatedPasteboard,
         startsMonitoring: false,
         performsLegacyCleanup: false,
         userDefaults: defaults,
-        monitoringDefaultsKey: key
+        monitoringDefaultsKey: key,
+        frontmostApplicationIdentifier: { nil }
     )
     #expect(!recreatedStore.isMonitoring)
 }
@@ -37,6 +43,7 @@ func monitoringPreferenceSurvivesStoreRecreation() throws {
 @Test @MainActor
 func oversizedTextIsRejectedWithAVisibleWarning() throws {
     let pasteboard = isolatedPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try enabledDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
@@ -45,7 +52,8 @@ func oversizedTextIsRejectedWithAVisibleWarning() throws {
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
         monitoringDefaultsKey: "monitoring",
-        configuration: .init(maximumTextBytes: 4)
+        configuration: .init(maximumTextBytes: 4),
+        frontmostApplicationIdentifier: { nil }
     )
 
     pasteboard.clearContents()
@@ -61,6 +69,7 @@ func oversizedTextIsRejectedWithAVisibleWarning() throws {
 @Test @MainActor
 func historyTrimsPromotesExternalDuplicatesAndDoesNotReorderManualCopies() throws {
     let pasteboard = isolatedPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try enabledDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
@@ -69,7 +78,8 @@ func historyTrimsPromotesExternalDuplicatesAndDoesNotReorderManualCopies() throw
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
         monitoringDefaultsKey: "monitoring",
-        configuration: .init(maximumItemCount: 3)
+        configuration: .init(maximumItemCount: 3),
+        frontmostApplicationIdentifier: { nil }
     )
 
     for value in ["A", "B", "C", "D"] {
@@ -104,6 +114,7 @@ func historyTrimsPromotesExternalDuplicatesAndDoesNotReorderManualCopies() throw
 @Test @MainActor
 func damagedPreferredImageFallsBackToAValidRepresentation() async throws {
     let pasteboard = isolatedPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try enabledDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
@@ -111,7 +122,8 @@ func damagedPreferredImageFallsBackToAValidRepresentation() async throws {
         startsMonitoring: false,
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
-        monitoringDefaultsKey: "monitoring"
+        monitoringDefaultsKey: "monitoring",
+        frontmostApplicationIdentifier: { nil }
     )
     let pngData = try makePNG(width: 18, height: 12)
     let jpegType = NSPasteboard.PasteboardType(UTType.jpeg.identifier)
@@ -132,6 +144,7 @@ func damagedPreferredImageFallsBackToAValidRepresentation() async throws {
 @Test @MainActor
 func readFailuresAreBoundedAndRecoverOnTheNextClipboardChange() throws {
     let pasteboard = isolatedPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try enabledDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
@@ -140,7 +153,8 @@ func readFailuresAreBoundedAndRecoverOnTheNextClipboardChange() throws {
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
         monitoringDefaultsKey: "monitoring",
-        configuration: .init(maximumReadRetryAttempts: 3)
+        configuration: .init(maximumReadRetryAttempts: 3),
+        frontmostApplicationIdentifier: { nil }
     )
 
     pasteboard.declareTypes([.string], owner: nil)
@@ -176,6 +190,7 @@ func aNewClipboardChangeWaitsForThePendingImageInsteadOfCancellingIt() async thr
     )
     let processor = GatedImageProcessor(output: processed)
     let pasteboard = isolatedPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try enabledDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
@@ -184,7 +199,8 @@ func aNewClipboardChangeWaitsForThePendingImageInsteadOfCancellingIt() async thr
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
         monitoringDefaultsKey: "monitoring",
-        imageProcessor: processor
+        imageProcessor: processor,
+        frontmostApplicationIdentifier: { nil }
     )
 
     pasteboard.clearContents()
@@ -206,16 +222,19 @@ func aNewClipboardChangeWaitsForThePendingImageInsteadOfCancellingIt() async thr
 
 @Test @MainActor
 func imageHistoryByteBudgetKeepsTheNewestImageThatFits() throws {
+    let pasteboard = isolatedPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try enabledDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let thumbnailData = try makePNG(width: 2, height: 2)
     let store = ClipboardStore(
-        pasteboard: isolatedPasteboard(),
+        pasteboard: pasteboard,
         startsMonitoring: false,
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
         monitoringDefaultsKey: "monitoring",
-        configuration: .init(maximumImageHistoryBytes: 5 + thumbnailData.count)
+        configuration: .init(maximumImageHistoryBytes: 5 + thumbnailData.count),
+        frontmostApplicationIdentifier: { nil }
     )
     let olderImage = try makeClipboardImage(
         data: Data(repeating: 1, count: 4),
@@ -238,14 +257,17 @@ func imageHistoryByteBudgetKeepsTheNewestImageThatFits() throws {
 
 @Test @MainActor
 func deletingAnItemSupportsUndoAndRedo() throws {
+    let pasteboard = isolatedPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try enabledDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
-        pasteboard: isolatedPasteboard(),
+        pasteboard: pasteboard,
         startsMonitoring: false,
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
-        monitoringDefaultsKey: "monitoring"
+        monitoringDefaultsKey: "monitoring",
+        frontmostApplicationIdentifier: { nil }
     )
     let item = ClipboardItem(text: "可撤销")
     store.restore(item)
@@ -298,6 +320,7 @@ func manuallyCopyingHistoryDoesNotCancelAnObservedExternalImage() async throws {
     )
     let processor = GatedImageProcessor(output: processed)
     let pasteboard = isolatedPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try enabledDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
@@ -306,7 +329,8 @@ func manuallyCopyingHistoryDoesNotCancelAnObservedExternalImage() async throws {
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
         monitoringDefaultsKey: "monitoring",
-        imageProcessor: processor
+        imageProcessor: processor,
+        frontmostApplicationIdentifier: { nil }
     )
 
     pasteboard.clearContents()
@@ -333,6 +357,7 @@ func multipleObservedImagesQueueWhileTheFirstImageIsSlow() async throws {
     let thumbnailData = try makePNG(width: 3, height: 3)
     let processor = FirstCallGatedImageProcessor(thumbnailData: thumbnailData)
     let pasteboard = isolatedPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try enabledDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
@@ -341,7 +366,8 @@ func multipleObservedImagesQueueWhileTheFirstImageIsSlow() async throws {
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
         monitoringDefaultsKey: "monitoring",
-        imageProcessor: processor
+        imageProcessor: processor,
+        frontmostApplicationIdentifier: { nil }
     )
 
     for byte in UInt8(1)...UInt8(3) {
@@ -365,6 +391,7 @@ func cancelledImageCaptureKeepsItsMemoryReservedUntilTheTaskEnds() async throws 
     let thumbnailData = try makePNG(width: 3, height: 3)
     let processor = FirstCallGatedImageProcessor(thumbnailData: thumbnailData)
     let pasteboard = isolatedPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try enabledDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
@@ -374,7 +401,8 @@ func cancelledImageCaptureKeepsItsMemoryReservedUntilTheTaskEnds() async throws 
         userDefaults: defaults.defaults,
         monitoringDefaultsKey: "monitoring",
         imageProcessor: processor,
-        configuration: .init(maximumPendingImageCaptureBytes: 1)
+        configuration: .init(maximumPendingImageCaptureBytes: 1),
+        frontmostApplicationIdentifier: { nil }
     )
 
     pasteboard.clearContents()
@@ -432,6 +460,7 @@ private actor GatedImageProcessor: ImageProcessing {
     private let output: ProcessedClipboardImage
     private var continuation: CheckedContinuation<Void, Never>?
     private var hasStarted = false
+    private var isReleased = false
 
     init(output: ProcessedClipboardImage) {
         self.output = output
@@ -439,19 +468,27 @@ private actor GatedImageProcessor: ImageProcessing {
 
     func process(_ candidate: ImageProcessingCandidate) async -> ImageProcessingOutcome {
         hasStarted = true
-        await withCheckedContinuation { continuation in
-            self.continuation = continuation
+        if !isReleased {
+            await withCheckedContinuation { continuation in
+                self.continuation = continuation
+            }
         }
         return .success(output)
     }
 
     func waitUntilStarted() async {
-        while !hasStarted {
+        let deadline: ContinuousClock.Instant = .now + .seconds(5)
+        while !hasStarted || continuation == nil {
+            if ContinuousClock.Instant.now >= deadline {
+                #expect(Bool(false), "Timed out waiting for image processor")
+                break
+            }
             await Task.yield()
         }
     }
 
     func release() {
+        isReleased = true
         let continuation = continuation
         self.continuation = nil
         continuation?.resume()
@@ -462,6 +499,7 @@ private actor FirstCallGatedImageProcessor: ImageProcessing {
     private let thumbnailData: Data
     private var firstContinuation: CheckedContinuation<Void, Never>?
     private var callCount = 0
+    private var isFirstCallReleased = false
 
     init(thumbnailData: Data) {
         self.thumbnailData = thumbnailData
@@ -469,7 +507,7 @@ private actor FirstCallGatedImageProcessor: ImageProcessing {
 
     func process(_ candidate: ImageProcessingCandidate) async -> ImageProcessingOutcome {
         callCount += 1
-        if callCount == 1 {
+        if callCount == 1, !isFirstCallReleased {
             await withCheckedContinuation { continuation in
                 firstContinuation = continuation
             }
@@ -488,12 +526,18 @@ private actor FirstCallGatedImageProcessor: ImageProcessing {
     }
 
     func waitUntilFirstCallStarted() async {
+        let deadline: ContinuousClock.Instant = .now + .seconds(5)
         while callCount == 0 || firstContinuation == nil {
+            if ContinuousClock.Instant.now >= deadline {
+                #expect(Bool(false), "Timed out waiting for image processor")
+                break
+            }
             await Task.yield()
         }
     }
 
     func releaseFirstCall() {
+        isFirstCallReleased = true
         let continuation = firstContinuation
         firstContinuation = nil
         continuation?.resume()

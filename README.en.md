@@ -25,7 +25,7 @@ ClipDeck is a **native, focused, and fast** clipboard history utility for macOS.
 - **One copy, one history entry:** Items copied together stay grouped and are restored in their original order.
 - **Finder files and folders:** Keeps a multi-file selection as one history item while storing references only—ClipDeck never reads or duplicates file contents.
 - **Pointer and keyboard friendly:** Press `⌃⌥V` (customizable; press it again to close), click an item or move with `↑` / `↓`, then press `Return`—or just double-click—to copy it.
-- **Always available from the menu bar:** See the eight most recent entries; click to restore or use the details button to open the matching entry.
+- **Always available from the menu bar:** A native menu lists the eight most recent entries; click or press `⌘1`–`⌘8` to restore one, or hold `⌥` to open its details.
 - **Session-level privacy:** History stays in memory and is cleared when ClipDeck quits. Nothing is written to disk or uploaded. Passwords and temporary content that apps mark as confidential are skipped, and you can ignore whole apps.
 - **Predictable controls:** Pause capture, search, delete and undo individual items, confirm before clearing, and return to the previous app after copying.
 - **Native launch at login (opt-in):** Off by default; when enabled, it uses the macOS login-item API instead of a persistent LaunchAgent.
@@ -174,6 +174,22 @@ Optional diagnostics:
 ```
 
 The debug workflow stops any existing ClipDeck instance, builds and verifies a temporary `.app`, then opens it through LaunchServices. The project intentionally prevents multiple instances; do not use `open -n`, which can stack duplicate windows with the same bundle identifier.
+
+### Mac App Store build
+
+Check the sandboxed build locally. This quits a running ClipDeck first, then opens the sandboxed copy:
+
+```bash
+./script/test_sandbox.sh
+```
+
+Submitting to the App Store needs an Apple Developer Program membership, with the Apple Distribution and Mac Installer Distribution certificates in your keychain. Create a Mac App Store Connect provisioning profile for `com.qiaoni.clipdeck` on the Apple Developer website, then run:
+
+```bash
+./script/package_app_store.sh ~/Downloads/ClipDeck.provisionprofile
+```
+
+The script builds a universal (Apple silicon and Intel) app, embeds the profile, signs it for distribution, and checks the sandbox entitlements and privacy manifest. It writes a signed `.pkg` to `dist/app-store/` for you to upload with Transporter. Raise `CFBundleVersion` in `script/ClipDeck-Info.plist` before every upload.
 
 ## Project structure
 

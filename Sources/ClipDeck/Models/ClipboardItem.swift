@@ -99,6 +99,27 @@ struct ClipboardImage {
 
     var isPDF: Bool { pasteboardType.rawValue == UTType.pdf.identifier }
 
+    var formatBadgeText: String {
+        if isPDF { return "PDF" }
+        if let utType = UTType(pasteboardType.rawValue) {
+            if utType.conforms(to: .png) { return "PNG" }
+            if utType.conforms(to: .jpeg) { return "JPEG" }
+            if utType.conforms(to: .tiff) { return "TIFF" }
+            if utType.conforms(to: .heic) { return "HEIC" }
+            if utType.conforms(to: .gif) { return "GIF" }
+            if utType.conforms(to: .webP) { return "WEBP" }
+            if utType.conforms(to: .bmp) { return "BMP" }
+            if let ext = utType.preferredFilenameExtension, !ext.isEmpty {
+                return ext.uppercased()
+            }
+        }
+        return "IMG"
+    }
+
+    var formattedDataSize: String {
+        ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file)
+    }
+
     var storageByteCount: Int {
         derivedRepresentations.reduce(renderingByteCount + data.count) { $0 + $1.data.count }
     }
@@ -201,7 +222,8 @@ struct ClipboardFileList {
             }
 
             let standardizedURL = url.standardizedFileURL
-            guard seenURLs.insert(standardizedURL.absoluteString).inserted else {
+            guard standardizedURL.isFileURL, !standardizedURL.path.isEmpty,
+                  seenURLs.insert(standardizedURL.absoluteString).inserted else {
                 return nil
             }
             return standardizedURL
@@ -235,6 +257,8 @@ struct ClipboardItem: Identifiable {
     let originalItems: [ClipboardRepresentationItem]
     let captureNote: String?
     let capturedAt: Date
+    let isPinned: Bool
+    let sourceAppBundleIdentifier: String?
 
     /// Kept for source compatibility with existing callers.
     var copiedAt: Date { capturedAt }
@@ -243,24 +267,75 @@ struct ClipboardItem: Identifiable {
     let preview: String
     let menuTitle: String
     let searchableText: String
+    let webURL: URL?
+    let detectedColor: DetectedClipboardColor?
 
     /// Relative to now, so a long-running session can tell days apart.
     var timestampText: String { Self.timestampText(for: capturedAt) }
 
-    init(id: UUID = UUID(), text: String, copiedAt: Date = .now) {
-        self.init(id: id, content: .text(text), copiedAt: copiedAt)
+    init(
+        id: UUID = UUID(),
+        text: String,
+        copiedAt: Date = .now,
+        isPinned: Bool = false,
+        sourceAppBundleIdentifier: String? = nil
+    ) {
+        self.init(
+            id: id,
+            content: .text(text),
+            copiedAt: copiedAt,
+            isPinned: isPinned,
+            sourceAppBundleIdentifier: sourceAppBundleIdentifier
+        )
     }
 
-    init(id: UUID = UUID(), image: ClipboardImage, copiedAt: Date = .now) {
-        self.init(id: id, content: .image(image), copiedAt: copiedAt)
+    init(
+        id: UUID = UUID(),
+        image: ClipboardImage,
+        copiedAt: Date = .now,
+        isPinned: Bool = false,
+        sourceAppBundleIdentifier: String? = nil
+    ) {
+        self.init(
+            id: id,
+            content: .image(image),
+            copiedAt: copiedAt,
+            isPinned: isPinned,
+            sourceAppBundleIdentifier: sourceAppBundleIdentifier
+        )
     }
 
-    init(id: UUID = UUID(), files: ClipboardFileList, copiedAt: Date = .now) {
-        self.init(id: id, content: .files(files), copiedAt: copiedAt)
+    init(
+        id: UUID = UUID(),
+        files: ClipboardFileList,
+        copiedAt: Date = .now,
+        isPinned: Bool = false,
+        sourceAppBundleIdentifier: String? = nil
+    ) {
+        self.init(
+            id: id,
+            content: .files(files),
+            copiedAt: copiedAt,
+            isPinned: isPinned,
+            sourceAppBundleIdentifier: sourceAppBundleIdentifier
+        )
     }
 
-    init(id: UUID = UUID(), content: Content, copiedAt: Date = .now) {
-        self.init(id: id, parts: [content], originalItems: [], copiedAt: copiedAt)
+    init(
+        id: UUID = UUID(),
+        content: Content,
+        copiedAt: Date = .now,
+        isPinned: Bool = false,
+        sourceAppBundleIdentifier: String? = nil
+    ) {
+        self.init(
+            id: id,
+            parts: [content],
+            originalItems: [],
+            copiedAt: copiedAt,
+            isPinned: isPinned,
+            sourceAppBundleIdentifier: sourceAppBundleIdentifier
+        )
     }
 
     init(
@@ -268,7 +343,9 @@ struct ClipboardItem: Identifiable {
         parts: [Content],
         originalItems: [ClipboardRepresentationItem] = [],
         captureNote: String? = nil,
-        copiedAt: Date = .now
+        copiedAt: Date = .now,
+        isPinned: Bool = false,
+        sourceAppBundleIdentifier: String? = nil
     ) {
         precondition(!parts.isEmpty)
         let content = parts[0]
@@ -278,6 +355,8 @@ struct ClipboardItem: Identifiable {
         self.originalItems = originalItems
         self.captureNote = captureNote
         self.capturedAt = copiedAt
+        self.isPinned = isPinned
+        self.sourceAppBundleIdentifier = sourceAppBundleIdentifier
 
         let preview: String
         switch content {
@@ -305,10 +384,47 @@ struct ClipboardItem: Identifiable {
             : preview
         self.preview = groupedPreview
         self.menuTitle = groupedPreview.truncated(to: 30)
+        if parts.count == 1, case .text(let singleText) = content {
+            self.webURL = Self.parseSingleWebURL(singleText)
+            self.detectedColor = DetectedClipboardColor.detect(in: singleText)
+        } else {
+            self.webURL = nil
+            self.detectedColor = nil
+        }
         // A line break keeps search terms from matching across part boundaries.
         self.searchableText = Self.normalizedSearchText(
             parts.map(Self.searchSource(for:)).joined(separator: "\n")
         )
+    }
+
+    init(
+        id: UUID,
+        parts: [Content],
+        originalItems: [ClipboardRepresentationItem],
+        captureNote: String?,
+        capturedAt: Date,
+        isPinned: Bool = false,
+        sourceAppBundleIdentifier: String? = nil,
+        preview: String,
+        menuTitle: String,
+        searchableText: String,
+        webURL: URL? = nil,
+        detectedColor: DetectedClipboardColor? = nil
+    ) {
+        precondition(!parts.isEmpty)
+        self.id = id
+        self.content = parts[0]
+        self.parts = parts
+        self.originalItems = originalItems
+        self.captureNote = captureNote
+        self.capturedAt = capturedAt
+        self.isPinned = isPinned
+        self.sourceAppBundleIdentifier = sourceAppBundleIdentifier
+        self.preview = preview
+        self.menuTitle = menuTitle
+        self.searchableText = searchableText
+        self.webURL = webURL
+        self.detectedColor = detectedColor
     }
 
     private static func searchSource(for content: Content) -> String {
@@ -317,18 +433,29 @@ struct ClipboardItem: Identifiable {
             return text
         case .image(let image):
             // Both languages, so "image" and "图片" work whatever the UI language.
-            return "图片 图像 image \(image.isPDF ? "PDF " : "")\(image.dimensionsText) \(image.textRepresentation ?? "")"
+            let asciiDimensions = image.pixelWidth > 0 && image.pixelHeight > 0
+                ? " \(image.pixelWidth)x\(image.pixelHeight)"
+                : ""
+            return "图片 图像 image \(image.isPDF ? "PDF " : "")\(image.dimensionsText)\(asciiDimensions) \(image.textRepresentation ?? "")"
         case .files(let files):
+            var keywords = ""
+            if files.references.contains(where: { !$0.isDirectory }) {
+                keywords += " 文件 file"
+            }
+            if files.references.contains(where: \.isDirectory) {
+                keywords += " 文件夹 folder"
+            }
             return files.references
                 .flatMap { [$0.displayName, $0.url.path] }
                 .joined(separator: " ")
-                + " 文件 文件夹 file folder"
+                + keywords
         }
     }
 
     var isMultiPart: Bool { parts.count > 1 }
 
     var hasRichText: Bool {
+        guard !(plainText ?? "").isEmpty else { return false }
         let richTypes = [
             NSPasteboard.PasteboardType.rtf.rawValue,
             NSPasteboard.PasteboardType.rtfd.rawValue,
@@ -383,7 +510,51 @@ struct ClipboardItem: Identifiable {
             },
             originalItems: originalItems.map { $0.droppingRebuildableData() },
             captureNote: captureNote,
-            copiedAt: capturedAt
+            capturedAt: capturedAt,
+            isPinned: isPinned,
+            sourceAppBundleIdentifier: sourceAppBundleIdentifier,
+            preview: preview,
+            menuTitle: menuTitle,
+            searchableText: searchableText,
+            webURL: webURL,
+            detectedColor: detectedColor
+        )
+    }
+
+    func replacingID(_ newID: UUID) -> ClipboardItem {
+        updatingMetadata(
+            id: newID,
+            isPinned: isPinned,
+            sourceAppBundleIdentifier: sourceAppBundleIdentifier
+        )
+    }
+
+    func settingPinned(_ pinned: Bool) -> ClipboardItem {
+        updatingMetadata(
+            id: id,
+            isPinned: pinned,
+            sourceAppBundleIdentifier: sourceAppBundleIdentifier
+        )
+    }
+
+    func updatingMetadata(
+        id newID: UUID,
+        isPinned newPinned: Bool,
+        sourceAppBundleIdentifier newSource: String?
+    ) -> ClipboardItem {
+        ClipboardItem(
+            id: newID,
+            parts: parts,
+            originalItems: originalItems,
+            captureNote: captureNote,
+            capturedAt: capturedAt,
+            isPinned: newPinned,
+            sourceAppBundleIdentifier: newSource,
+            preview: preview,
+            menuTitle: menuTitle,
+            searchableText: searchableText,
+            webURL: webURL,
+            detectedColor: detectedColor
         )
     }
 
@@ -414,6 +585,8 @@ struct ClipboardItem: Identifiable {
     var localizedContentType: String {
         if isMultiPart { return L10n.string("组合内容") }
         if image?.isPDF == true { return "PDF" }
+        if webURL != nil { return L10n.string("链接") }
+        if detectedColor != nil { return L10n.string("颜色") }
         switch content {
         case .text:
             return L10n.string("文字")
@@ -427,6 +600,8 @@ struct ClipboardItem: Identifiable {
     var systemImageName: String {
         if isMultiPart { return "square.stack.3d.up" }
         if image?.isPDF == true { return "doc.richtext" }
+        if webURL != nil { return "link" }
+        if detectedColor != nil { return "paintpalette" }
         switch content {
         case .text:
             return "doc.text"
@@ -435,6 +610,27 @@ struct ClipboardItem: Identifiable {
         case .files:
             return "doc.on.doc"
         }
+    }
+
+    private static func parseSingleWebURL(_ text: String) -> URL? {
+        guard let start = text.firstIndex(where: { !$0.isWhitespace }) else { return nil }
+        var end = text.endIndex
+        while end > start {
+            let previous = text.index(before: end)
+            if !text[previous].isWhitespace { break }
+            end = previous
+        }
+        let trimmed = text[start..<end]
+        let lowerPrefix = trimmed.prefix(8).lowercased()
+        guard (lowerPrefix == "https://" && trimmed.count > 8)
+                || (lowerPrefix.hasPrefix("http://") && trimmed.count > 7),
+              !trimmed.contains(where: \.isWhitespace),
+              let url = URL(string: String(trimmed)),
+              let host = url.host,
+              !host.isEmpty else {
+            return nil
+        }
+        return url
     }
 
     var localizedCopyActionTitle: String {
@@ -501,7 +697,7 @@ struct ClipboardItem: Identifiable {
     static func normalizedSearchText(_ text: String) -> String {
         text.folding(
             options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
-            locale: .current
+            locale: nil
         ).precomposedStringWithCanonicalMapping
     }
 

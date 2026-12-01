@@ -5,7 +5,7 @@ APP_NAME="ClipDeck"
 PIDS=()
 
 set +e
-PGREP_OUTPUT="$(pgrep -x "$APP_NAME" 2>&1)"
+PGREP_OUTPUT="$(pgrep -u "$(id -u)" -x "$APP_NAME" 2>&1)"
 PGREP_STATUS=$?
 set -e
 
@@ -47,6 +47,10 @@ while IFS= read -r pid; do
       ;;
   esac
 done <<<"$PGREP_OUTPUT"
+
+if [[ ${#PIDS[@]} -eq 0 ]]; then
+  exit 0
+fi
 
 for pid in "${PIDS[@]}"; do
   if ! current_path="$(ps -ww -p "$pid" -o comm= 2>/dev/null)"; then

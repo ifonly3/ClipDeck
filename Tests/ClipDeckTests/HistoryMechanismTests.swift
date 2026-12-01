@@ -149,6 +149,55 @@ struct HistoryMechanismTests {
         #expect(olderText.count > time(lastWeek).count)
     }
 
+    @Test func invalidatedRedoActionsArePurgedInsteadOfEvictingLiveUndoActions() throws {
+        let fixture = try MechanismFixture(configuration: .init(maximumUndoItemCount: 2))
+        defer { fixture.close() }
+        let a = ClipboardItem(text: "A", copiedAt: Date(timeIntervalSince1970: 3))
+        let b = ClipboardItem(text: "B", copiedAt: Date(timeIntervalSince1970: 2))
+        let c = ClipboardItem(text: "C", copiedAt: Date(timeIntervalSince1970: 1))
+        fixture.store.restore(c)
+        fixture.store.restore(b)
+        fixture.store.restore(a)
+
+        let manager = UndoManager()
+        manager.groupsByEvent = false
+
+        fixture.store.delete(b, undoManager: manager)
+        fixture.store.delete(a, undoManager: manager)
+        manager.undo() // Restores A, registers Delete(A) on redo stack
+        fixture.store.delete(c, undoManager: manager) // Clears redo stack; must not evict Restore(B)
+
+        manager.undo()
+        manager.undo()
+        #expect(fixture.store.items.map(\.text) == ["A", "B", "C"])
+    }
+
+    @Test func searchDistinguishesFilesFromFoldersAndMatchesAsciiDimensions() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ClipDeckSearch-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("report.txt")
+        try Data("hi".utf8).write(to: file)
+
+        let fileList = try #require(ClipboardFileList(urls: [file]))
+        let fileItem = ClipboardItem(parts: [.files(fileList)])
+        #expect(ClipboardSearchQuery("文件").matches(fileItem))
+        #expect(!ClipboardSearchQuery("文件夹").matches(fileItem))
+
+        let folderList = try #require(ClipboardFileList(urls: [directory]))
+        let folderItem = ClipboardItem(parts: [.files(folderList)])
+        #expect(ClipboardSearchQuery("文件夹").matches(folderItem))
+
+        let fixture = try MechanismFixture()
+        defer { fixture.close() }
+        fixture.write(data: try mechanismJPEG(red: 120, blue: 80), type: jpegType)
+        fixture.store.pollPasteboard()
+        await fixture.store.waitForPendingImageCapture()
+        let imageItem = try #require(fixture.store.items.first)
+        #expect(ClipboardSearchQuery("64x48").matches(imageItem))
+    }
+
     private func measuredStorage(of jpeg: Data) async throws -> (full: Int, compact: Int) {
         let probe = try MechanismFixture()
         defer { probe.close() }
@@ -177,7 +226,10 @@ struct HistoryMechanismTests {
             ("&lt;b&gt; stays literal", "<b> stays literal"),
             ("&unknown; &AMP; &#xD800; &#65;&#x42;", "&unknown; &AMP; &#xD800; AB"),
             ("&#99999999999999999999;", "&#99999999999999999999;"),
-            ("<scripts>kept</scripts>", "kept")
+            ("<scripts>kept</scripts>", "kept"),
+            (#"<div data-expr="a > b">Hello</div>"#, "Hello\n"),
+            ("a<!-->b<!--->c", "abc"),
+            ("<tr><td>col1</td><td>col2</td></tr>", "col1\tcol2\n")
         ]
         for (html, expected) in cases {
             #expect(HTMLTextExtractor.plainText(fromHTML: html) == expected, "\(html)")
@@ -198,6 +250,7 @@ struct HistoryMechanismTests {
     @Test func stopsJustPastTheOutputLimit() {
         let text = HTMLTextExtractor.plainText(fromHTML: String(repeating: "a", count: 1_000), maximumOutputBytes: 10)
         #expect(text.utf8.count == 11)
+        #expect(HTMLTextExtractor.plainText(fromHTML: "<p>Hi</p>", maximumOutputBytes: Int.max) == "Hi\n")
     }
 
     @Test func oversizedPlainTextIsReportedWithoutDecodingAllOfIt() {

@@ -12,8 +12,28 @@ struct PasteboardItemSnapshot: Sendable {
     let oversizedTypes: [String]
     let imageSignature: Data
     let textRepresentation: String?
+    let hasFiles: Bool
 
-    var hasFiles: Bool { types.contains(where: PasteboardSnapshotReader.isFileType) }
+    init(
+        index: Int,
+        types: [String],
+        representations: [String: Data],
+        unreadableTypes: [String],
+        oversizedTypes: [String],
+        imageSignature: Data,
+        textRepresentation: String?,
+        hasFiles: Bool? = nil
+    ) {
+        self.index = index
+        self.types = types
+        self.representations = representations
+        self.unreadableTypes = unreadableTypes
+        self.oversizedTypes = oversizedTypes
+        self.imageSignature = imageSignature
+        self.textRepresentation = textRepresentation
+        self.hasFiles = hasFiles ?? types.contains(where: PasteboardSnapshotReader.isFileType)
+    }
+
     var byteCount: Int { representations.values.reduce(0) { $0 + $1.count } }
 }
 
@@ -23,6 +43,7 @@ struct PasteboardSnapshot: Sendable {
     let byteLimit: Int
     let imageByteLimit: Int
     let tooManyItems: Bool
+    var declaredSourceBundleIdentifier: String? = nil
     var byteCount: Int { items.reduce(0) { $0 + $1.byteCount } }
 }
 
@@ -47,15 +68,24 @@ final class PasteboardSnapshotReader: Sendable {
         /// Text longer than this is rejected anyway; derive at most one byte more.
         var maximumTextBytes: Int? = nil
         var privacy = CapturePrivacyRules.disabled
+        var access = PasteboardAccess.allowed
     }
 
     static let legacyFiles = "NSFilenamesPboardType"
     static let plainText = NSPasteboard.PasteboardType.string.rawValue
+    static let urlType = NSPasteboard.PasteboardType.URL.rawValue
     static let richTypes = [
         NSPasteboard.PasteboardType.rtf.rawValue,
         NSPasteboard.PasteboardType.rtfd.rawValue,
         NSPasteboard.PasteboardType.html.rawValue
     ]
+    private static let standaloneRasterImageTypes: Set<String> = [
+        UTType.png.identifier,
+        UTType.tiff.identifier,
+        UTType.jpeg.identifier
+    ]
+    private static let maximumSourceIdentifierBytes = 1_024
+    private static let maximumTemporaryFileInspectionBytes = 64 * 1024
 
     func read(name: String, changeCount: Int, limits: Limits) async -> PasteboardSnapshotOutcome {
         await MainActor.run {
@@ -77,37 +107,69 @@ final class PasteboardSnapshotReader: Sendable {
         limits: Limits
     ) -> PasteboardSnapshotOutcome {
         guard pasteboard.changeCount == changeCount else { return .changed }
+        // macOS would refuse the reads anyway; don't touch the data.
+        if limits.access == .denied {
+            return .unavailable
+        }
         guard let globalTypes = pasteboard.types else { return .unavailable }
-        // Decide on privacy from type names alone, before any data is read.
+        // Check concealed/transient markers before reading any pasteboard data,
+        // including org.nspasteboard.source.
         let typeNames = globalTypes.map(\.rawValue)
-        let declaredSource = !limits.privacy.ignoredBundleIdentifiers.isEmpty
-            && typeNames.contains(CapturePrivacyRules.sourceType)
-            ? pasteboard.string(forType: .init(CapturePrivacyRules.sourceType))
-            : nil
+        if let marker = limits.privacy.matchedMarker(in: typeNames) {
+            return .skipped(.markedContent(marker))
+        }
+        let declaredSource = readBoundedSourceIdentifier(
+            from: nil,
+            pasteboard: pasteboard,
+            typeNames: typeNames
+        )
         if let reason = limits.privacy.skipReason(types: typeNames, declaredSource: declaredSource) {
             return .skipped(reason)
         }
         let sourceItems = pasteboard.pasteboardItems ?? []
         guard sourceItems.count <= limits.maximumItems else {
             return .success(.init(changeCount: changeCount, items: [], byteLimit: limits.maximumBytes,
-                imageByteLimit: limits.maximumImageBytes ?? limits.maximumBytes, tooManyItems: true))
+                imageByteLimit: limits.maximumImageBytes ?? limits.maximumBytes, tooManyItems: true,
+                declaredSourceBundleIdentifier: declaredSource))
         }
         let sources: [NSPasteboardItem?] = sourceItems.isEmpty
             ? (globalTypes.isEmpty ? [] : [nil]) : sourceItems.map(Optional.some)
         var snapshots: [PasteboardItemSnapshot] = []
         var remainingBytes = limits.maximumBytes
         var remainingImageBytes = limits.maximumImageBytes ?? limits.maximumBytes
+        var skippedItemReason: CaptureSkipReason?
 
         for (index, source) in sources.enumerated() {
             guard pasteboard.changeCount == changeCount else { return .changed }
-            let types = (source?.types ?? globalTypes).map(\.rawValue)
-            let hasFiles = types.contains(where: isFileType)
+            let rawTypes = (source?.types ?? globalTypes).map(\.rawValue)
+            if let source,
+               let reason = itemSkipReason(
+                   for: source,
+                   types: rawTypes,
+                   fallbackDeclaredSource: declaredSource,
+                   privacy: limits.privacy
+               ) {
+                if sources.count == 1 {
+                    return .skipped(reason)
+                }
+                skippedItemReason = reason
+                continue
+            }
+            let rawHasFiles = rawTypes.contains(where: isFileType)
+            let prefersImage = rawHasFiles && shouldPreferImageOverTemporaryFiles(
+                source: source,
+                pasteboard: pasteboard,
+                types: rawTypes,
+                maximumBytes: remainingBytes
+            )
+            let hasFiles = rawHasFiles && !prefersImage
+            let types = prefersImage ? rawTypes.filter { !isFileType($0) } : rawTypes
             var selectedTypes: [String]
             if hasFiles {
                 selectedTypes = types.filter(isFileType)
             } else {
                 selectedTypes = imageTypes(types, maximumCandidates: limits.maximumImageCandidates)
-                selectedTypes += ([plainText, NSPasteboard.PasteboardType.URL.rawValue] + richTypes)
+                selectedTypes += ([plainText, urlType] + richTypes)
                     .filter { types.contains($0) }
             }
             var representations: [String: Data] = [:]
@@ -122,15 +184,46 @@ final class PasteboardSnapshotReader: Sendable {
                     oversized.append(type)
                     continue
                 }
-                let pasteboardType = NSPasteboard.PasteboardType(type)
-                let data = source?.data(forType: pasteboardType)
-                    ?? (source == nil ? pasteboard.data(forType: pasteboardType) : nil)
-                guard let data else { unreadable.append(type); continue }
-                let typeLimit: Int
-                if isImageType(type) { typeLimit = min(remainingBytes, remainingImageBytes) }
-                else if richTypes.contains(type) { typeLimit = min(remainingBytes, limits.maximumRichRepresentationBytes) }
-                else { typeLimit = remainingBytes }
-                guard data.count <= typeLimit else { oversized.append(type); continue }
+                let readOutcome: (stored: Data?, isUnreadable: Bool, isOversized: Bool) = autoreleasepool {
+                    let pasteboardType = NSPasteboard.PasteboardType(type)
+                    let rawData = source?.data(forType: pasteboardType)
+                        ?? (source == nil ? pasteboard.data(forType: pasteboardType) : nil)
+                    guard let rawData else {
+                        return (nil, true, false)
+                    }
+                    if (type == plainText || type == urlType),
+                       let maximumTextBytes = limits.maximumTextBytes,
+                       rawData.count > min(remainingBytes, maximumTextBytes) {
+                        if type == plainText {
+                            let sentinelLength = min(rawData.count, min(maximumTextBytes + 4, remainingBytes))
+                            if sentinelLength > maximumTextBytes {
+                                return (copiedPrefix(of: rawData, maxCount: sentinelLength), false, false)
+                            }
+                        }
+                        return (nil, false, true)
+                    }
+                    let typeLimit: Int
+                    if isImageType(type) {
+                        typeLimit = min(remainingBytes, remainingImageBytes)
+                    } else if richTypes.contains(type) {
+                        typeLimit = min(remainingBytes, limits.maximumRichRepresentationBytes)
+                    } else {
+                        typeLimit = remainingBytes
+                    }
+                    guard rawData.count <= typeLimit else {
+                        return (nil, false, true)
+                    }
+                    return (rawData, false, false)
+                }
+                if readOutcome.isUnreadable {
+                    unreadable.append(type)
+                    continue
+                }
+                if readOutcome.isOversized {
+                    oversized.append(type)
+                    continue
+                }
+                guard let data = readOutcome.stored else { continue }
                 representations[type] = data
                 remainingBytes -= data.count
                 if isImageType(type) { remainingImageBytes -= data.count }
@@ -151,15 +244,172 @@ final class PasteboardSnapshotReader: Sendable {
                 unreadableTypes: unreadable,
                 oversizedTypes: oversized,
                 imageSignature: Data(imageHasher.finalize()),
-                textRepresentation: text(from: representations, maximumBytes: limits.maximumTextBytes)
+                textRepresentation: text(from: representations, maximumBytes: limits.maximumTextBytes),
+                hasFiles: hasFiles
             ))
         }
         guard pasteboard.changeCount == changeCount else { return .changed }
+        if snapshots.isEmpty, let skippedItemReason {
+            return .skipped(skippedItemReason)
+        }
         return .success(.init(
             changeCount: changeCount, items: snapshots,
             byteLimit: limits.maximumBytes,
-            imageByteLimit: limits.maximumImageBytes ?? limits.maximumBytes, tooManyItems: false
+            imageByteLimit: limits.maximumImageBytes ?? limits.maximumBytes, tooManyItems: false,
+            declaredSourceBundleIdentifier: declaredSource
         ))
+    }
+
+    @MainActor
+    static func readBoundedSourceIdentifier(
+        from item: NSPasteboardItem?,
+        pasteboard: NSPasteboard?,
+        typeNames: [String],
+        privacy: CapturePrivacyRules? = nil
+    ) -> String? {
+        if let privacy, privacy.ignoredBundleIdentifiers.isEmpty {
+            return nil
+        }
+        guard let matchedType = typeNames.first(where: {
+                  $0.caseInsensitiveCompare(CapturePrivacyRules.sourceType) == .orderedSame
+              }) else {
+            return nil
+        }
+        let pasteboardType = NSPasteboard.PasteboardType(matchedType)
+        return autoreleasepool {
+            let data = item?.data(forType: pasteboardType)
+                ?? (item == nil ? pasteboard?.data(forType: pasteboardType) : nil)
+            guard let data, data.count <= maximumSourceIdentifierBytes else {
+                return nil
+            }
+            return String(data: data, encoding: .utf8)
+        }
+    }
+
+    @MainActor
+    private static func itemSkipReason(
+        for item: NSPasteboardItem,
+        types: [String],
+        fallbackDeclaredSource: String?,
+        privacy: CapturePrivacyRules
+    ) -> CaptureSkipReason? {
+        if let marker = privacy.matchedMarker(in: types) {
+            return .markedContent(marker)
+        }
+        let itemSource: String?
+        if privacy.ignoredBundleIdentifiers.isEmpty {
+            itemSource = fallbackDeclaredSource
+        } else {
+            itemSource = readBoundedSourceIdentifier(
+                from: item,
+                pasteboard: nil,
+                typeNames: types
+            ) ?? fallbackDeclaredSource
+        }
+        return privacy.skipReason(types: types, declaredSource: itemSource)
+    }
+
+    @MainActor
+    private static func shouldPreferImageOverTemporaryFiles(
+        source: NSPasteboardItem?,
+        pasteboard: NSPasteboard,
+        types: [String],
+        maximumBytes: Int
+    ) -> Bool {
+        guard types.contains(where: { standaloneRasterImageTypes.contains($0) }) else {
+            return false
+        }
+        let inspectionBudget = min(max(0, maximumBytes), maximumTemporaryFileInspectionBytes)
+        guard inspectionBudget > 0 else { return false }
+        let urls = autoreleasepool {
+            inspectFileURLs(
+                source: source,
+                pasteboard: pasteboard,
+                types: types,
+                maximumBytes: inspectionBudget
+            )
+        }
+        guard !urls.isEmpty else { return false }
+        return urls.allSatisfy(isTemporaryImageFileURL)
+    }
+
+    @MainActor
+    private static func inspectFileURLs(
+        source: NSPasteboardItem?,
+        pasteboard: NSPasteboard,
+        types: [String],
+        maximumBytes: Int
+    ) -> [URL] {
+        for type in types where type != legacyFiles && isFileType(type) {
+            let pasteboardType = NSPasteboard.PasteboardType(type)
+            let data = source?.data(forType: pasteboardType)
+                ?? (source == nil ? pasteboard.data(forType: pasteboardType) : nil)
+            guard let data, data.count <= maximumBytes,
+                  let value = String(data: data, encoding: .utf8) else {
+                return []
+            }
+            if let url = URL(string: value), url.isFileURL {
+                return [url]
+            }
+            if value.hasPrefix("/") {
+                return [URL(fileURLWithPath: value)]
+            }
+        }
+        if types.contains(legacyFiles) {
+            let pasteboardType = NSPasteboard.PasteboardType(legacyFiles)
+            let data = source?.data(forType: pasteboardType)
+                ?? (source == nil ? pasteboard.data(forType: pasteboardType) : nil)
+            guard let data, data.count <= maximumBytes,
+                  let paths = try? PropertyListSerialization.propertyList(
+                      from: data,
+                      format: nil
+                  ) as? [String] else {
+                return []
+            }
+            return paths.map { URL(fileURLWithPath: $0) }
+        }
+        return []
+    }
+
+    private static func isTemporaryImageFileURL(_ url: URL) -> Bool {
+        guard url.isFileURL, !url.hasDirectoryPath else { return false }
+        let path = url.standardizedFileURL.path
+        guard isTemporaryOrCachePath(path) else { return false }
+        let pathExtension = url.pathExtension
+        if pathExtension.isEmpty || pathExtension.caseInsensitiveCompare("tmp") == .orderedSame {
+            return true
+        }
+        guard let fileType = UTType(filenameExtension: pathExtension) else {
+            return false
+        }
+        return fileType.conforms(to: .image) && fileType != .icns
+    }
+
+    private static func isTemporaryOrCachePath(_ path: String) -> Bool {
+        let rawTempDir = NSTemporaryDirectory()
+        let tempPrefix = rawTempDir.hasSuffix("/") ? rawTempDir : rawTempDir + "/"
+        if path.hasPrefix(tempPrefix) {
+            return true
+        }
+        if tempPrefix.hasPrefix("/var/"), path.hasPrefix("/private" + tempPrefix) {
+            return true
+        }
+        if path.hasPrefix("/var/folders/")
+            || path.hasPrefix("/private/var/folders/")
+            || path.hasPrefix("/tmp/")
+            || path.hasPrefix("/private/tmp/") {
+            return true
+        }
+        return path.contains("/Library/Caches/") || path.contains("/Data/tmp/")
+    }
+
+    private static func copiedPrefix(of data: Data, maxCount: Int) -> Data {
+        let count = min(data.count, max(0, maxCount))
+        guard count > 0 else { return Data() }
+        return data.prefix(count).withUnsafeBytes { buffer in
+            guard let baseAddress = buffer.baseAddress else { return Data() }
+            return Data(bytes: baseAddress, count: buffer.count)
+        }
     }
 
     static func isFileType(_ type: String) -> Bool {

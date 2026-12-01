@@ -32,7 +32,10 @@ final class WindowCoordinator: ObservableObject {
 
     private let defaults: UserDefaults
     private var previousApplication: NSRunningApplication?
+    private var lastExternalApplication: NSRunningApplication?
     private var mainWindowOpener: (() -> Void)?
+    private var settingsOpener: (() -> Void)?
+    nonisolated(unsafe) private var workspaceActivationObserver: NSObjectProtocol?
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -43,6 +46,35 @@ final class WindowCoordinator: ObservableObject {
                 forKey: Self.closesWindowAfterCopyDefaultsKey
             )
         }
+
+        if let frontmost = NSWorkspace.shared.frontmostApplication,
+           Self.isTrackableExternalRegularApplication(frontmost) {
+            self.lastExternalApplication = frontmost
+        }
+
+        workspaceActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let activated = notification.userInfo?[NSWorkspace.applicationUserInfoKey]
+                as? NSRunningApplication
+            MainActor.assumeIsolated {
+                guard let self else {
+                    return
+                }
+                guard let candidate = activated ?? NSWorkspace.shared.frontmostApplication else {
+                    return
+                }
+                self.handleActivatedApplication(candidate)
+            }
+        }
+    }
+
+    deinit {
+        if let workspaceActivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspaceActivationObserver)
+        }
     }
 
     /// Views that can open SwiftUI windows hand over their `openWindow` action,
@@ -51,10 +83,43 @@ final class WindowCoordinator: ObservableObject {
         mainWindowOpener = opener
     }
 
+    /// On macOS 14 and later only a SwiftUI action can open Settings, so a
+    /// window view hands its `openSettings` over for the menu-bar menu to use.
+    func registerSettingsOpener(_ opener: @escaping () -> Void) {
+        settingsOpener = opener
+    }
+
+    /// Opens history from AppKit surfaces such as the menu-bar menu, which
+    /// have no `openWindow` action of their own.
+    func openHistory(selecting itemID: ClipboardItem.ID?) {
+        presentMainWindow(
+            selecting: itemID,
+            open: mainWindowOpener ?? Self.openMainWindowThroughWindowMenu
+        )
+    }
+
+    /// Opens Settings from AppKit surfaces such as the menu-bar menu.
+    func presentSettings() {
+        guard let settingsOpener else {
+            SettingsWindowPresenter.openLegacySettings()
+            return
+        }
+        if #available(macOS 14.0, *) {
+            NSApp.activate()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        settingsOpener()
+        SettingsWindowPresenter.bringSettingsForward()
+    }
+
     /// The global shortcut toggles history: it opens the window, or closes it
     /// and returns to the previous app when the window is already in front.
     func handleGlobalShortcut() {
-        if NSApp.isActive, let mainWindow = Self.mainWindow, mainWindow.isVisible, mainWindow.isKeyWindow {
+        if NSApp.isActive,
+           let mainWindow = Self.mainWindow,
+           mainWindow.isVisible,
+           mainWindow.isKeyWindow || mainWindow.attachedSheet != nil {
             returnToPreviousApplication(closeKeyWindow: true)
             return
         }
@@ -79,13 +144,21 @@ final class WindowCoordinator: ObservableObject {
         presentationID = UUID()
         requestedItemID = itemID
         rememberFrontmostApplication()
+        if let existingWindow = Self.mainWindow {
+            Self.configureMainWindowBehavior(existingWindow)
+        }
         open()
-        NSApp.activate(ignoringOtherApps: true)
+        if #available(macOS 14.0, *) {
+            NSApp.activate()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
 
         DispatchQueue.main.async {
             guard let mainWindow = Self.mainWindow else {
                 return
             }
+            Self.configureMainWindowBehavior(mainWindow)
             if mainWindow.isMiniaturized {
                 mainWindow.deminiaturize(nil)
             }
@@ -95,27 +168,32 @@ final class WindowCoordinator: ObservableObject {
     }
 
     /// Closes the active ClipDeck surface and returns to the app used before ClipDeck.
-    func returnToPreviousApplicationIfNeeded() {
+    func returnToPreviousApplicationIfNeeded(closeMainWindow: Bool = true) {
         guard closesWindowAfterCopy else {
             return
         }
 
-        returnToPreviousApplication(closeKeyWindow: true)
+        returnToPreviousApplication(closeKeyWindow: closeMainWindow)
     }
 
     func returnToPreviousApplication(closeKeyWindow: Bool = true) {
-        let applicationToRestore = previousApplication
+        let candidate = previousApplication ?? lastExternalApplication
+        let applicationToRestore = candidate.flatMap { Self.isExternalApplication($0) ? $0 : nil }
         forgetPreviousApplication()
 
         if closeKeyWindow,
            let mainWindow = Self.mainWindow,
            mainWindow.isVisible {
-            mainWindow.performClose(nil)
+            Self.dismissSheetsAndClose(mainWindow)
         }
 
-        if let applicationToRestore,
-           !applicationToRestore.isTerminated {
-            applicationToRestore.activate(options: [.activateIgnoringOtherApps])
+        if let applicationToRestore {
+            if #available(macOS 14.0, *) {
+                NSApp.yieldActivation(to: applicationToRestore)
+                _ = applicationToRestore.activate(options: [])
+            } else {
+                _ = applicationToRestore.activate(options: [.activateIgnoringOtherApps])
+            }
         }
     }
 
@@ -141,13 +219,69 @@ final class WindowCoordinator: ObservableObject {
     }
 
     func rememberFrontmostApplication() {
-        guard let candidate = NSWorkspace.shared.frontmostApplication,
-              candidate.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-              candidate.bundleIdentifier != Bundle.main.bundleIdentifier else {
+        if let candidate = NSWorkspace.shared.frontmostApplication,
+           Self.isExternalApplication(candidate) {
+            if candidate.activationPolicy == .regular {
+                lastExternalApplication = candidate
+            }
+            previousApplication = candidate
+            previousApplicationName = candidate.localizedName
             return
         }
 
-        previousApplication = candidate
-        previousApplicationName = candidate.localizedName
+        if let fallback = lastExternalApplication,
+           Self.isExternalApplication(fallback) {
+            previousApplication = fallback
+            previousApplicationName = fallback.localizedName
+        } else {
+            forgetPreviousApplication()
+        }
+    }
+
+    private func handleActivatedApplication(_ candidate: NSRunningApplication) {
+        guard Self.isTrackableExternalRegularApplication(candidate) else {
+            return
+        }
+        lastExternalApplication = candidate
+        if previousApplication != nil {
+            previousApplication = candidate
+            previousApplicationName = candidate.localizedName
+        }
+    }
+
+    private static func isExternalApplication(_ candidate: NSRunningApplication) -> Bool {
+        guard !candidate.isTerminated,
+              candidate.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+            return false
+        }
+        if let mainBundleID = Bundle.main.bundleIdentifier,
+           candidate.bundleIdentifier == mainBundleID {
+            return false
+        }
+        return true
+    }
+
+    private static func isTrackableExternalRegularApplication(_ candidate: NSRunningApplication) -> Bool {
+        isExternalApplication(candidate) && candidate.activationPolicy == .regular
+    }
+
+    private static func configureMainWindowBehavior(_ window: NSWindow) {
+        if !window.collectionBehavior.contains(.canJoinAllSpaces),
+           !window.collectionBehavior.contains(.moveToActiveSpace) {
+            window.collectionBehavior.insert(.moveToActiveSpace)
+        }
+    }
+
+    private static func dismissSheetsAndClose(_ window: NSWindow) {
+        for sheet in window.sheets.reversed() {
+            window.endSheet(sheet, returnCode: .cancel)
+        }
+        if let attachedSheet = window.attachedSheet {
+            window.endSheet(attachedSheet, returnCode: .cancel)
+        }
+        window.performClose(nil)
+        if window.isVisible {
+            window.close()
+        }
     }
 }

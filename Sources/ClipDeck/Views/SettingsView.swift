@@ -90,7 +90,7 @@ private struct GeneralSettingsPane: View {
             }
             .background(.bar)
         }
-        .frame(height: 660)
+        .frame(minHeight: 440, idealHeight: 560, maxHeight: 640)
         .onAppear {
             loginItemManager.refresh()
         }
@@ -161,6 +161,7 @@ private struct GeneralSettingsPane: View {
 
 private struct PrivacySettingsPane: View {
     @EnvironmentObject private var privacySettings: CapturePrivacySettings
+    @State private var ignoredApplications: [IgnoredApplicationInfo] = []
 
     var body: some View {
         Form {
@@ -186,10 +187,10 @@ private struct PrivacySettingsPane: View {
                         .foregroundStyle(.secondary)
                 }
 
-                ForEach(privacySettings.ignoredBundleIdentifiers, id: \.self) { identifier in
+                ForEach(ignoredApplications) { info in
                     IgnoredApplicationRow(
-                        info: IgnoredApplicationInfo(bundleIdentifier: identifier),
-                        onRemove: { privacySettings.stopIgnoring(bundleIdentifier: identifier) }
+                        info: info,
+                        onRemove: { privacySettings.stopIgnoring(bundleIdentifier: info.bundleIdentifier) }
                     )
                 }
 
@@ -227,7 +228,19 @@ private struct PrivacySettingsPane: View {
             }
         }
         .formStyle(.grouped)
-        .frame(height: 590)
+        .frame(minHeight: 440, idealHeight: 560, maxHeight: 640)
+        .onAppear {
+            reloadIgnoredApplications()
+        }
+        .onChange(of: privacySettings.ignoredBundleIdentifiers) { _ in
+            reloadIgnoredApplications()
+        }
+    }
+
+    private func reloadIgnoredApplications() {
+        ignoredApplications = privacySettings.ignoredBundleIdentifiers.map {
+            IgnoredApplicationInfo(bundleIdentifier: $0)
+        }
     }
 
     private func addApplications() {
@@ -238,9 +251,21 @@ private struct PrivacySettingsPane: View {
         panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
         panel.prompt = L10n.string("忽略")
         panel.message = L10n.string("选择不想记录剪贴板内容的应用")
-        guard panel.runModal() == .OK else { return }
-        for url in panel.urls {
-            privacySettings.ignoreApplication(at: url)
+
+        let settings = privacySettings
+        if let window = NSApp.keyWindow {
+            panel.beginSheetModal(for: window) { response in
+                MainActor.assumeIsolated {
+                    guard response == .OK else { return }
+                    for url in panel.urls {
+                        settings.ignoreApplication(at: url)
+                    }
+                }
+            }
+        } else if panel.runModal() == .OK {
+            for url in panel.urls {
+                settings.ignoreApplication(at: url)
+            }
         }
     }
 }

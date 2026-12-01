@@ -2,6 +2,33 @@ import Carbon
 import Combine
 import Foundation
 
+private final class HotKeyCallbackBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var manager: GlobalHotKeyManager?
+    private var isInvalidated = false
+
+    init(manager: GlobalHotKeyManager) {
+        self.manager = manager
+    }
+
+    func invalidate() {
+        lock.lock()
+        isInvalidated = true
+        manager = nil
+        lock.unlock()
+    }
+
+    func dispatchIfValid() {
+        lock.lock()
+        let target = isInvalidated ? nil : manager
+        lock.unlock()
+        guard let target else { return }
+        Task { @MainActor [weak target] in
+            target?.invokeAction()
+        }
+    }
+}
+
 /// Registers one system-wide shortcut, while leaving window creation to SwiftUI.
 @MainActor
 final class GlobalHotKeyManager: NSObject, ObservableObject {
@@ -32,6 +59,8 @@ final class GlobalHotKeyManager: NSObject, ObservableObject {
     // main-actor isolated; `nonisolated(unsafe)` only lets deinit release the C refs.
     nonisolated(unsafe) private var eventHandler: EventHandlerRef?
     nonisolated(unsafe) private var hotKey: EventHotKeyRef?
+    nonisolated(unsafe) private var callbackBoxPointer: UnsafeMutableRawPointer?
+    private var isSuspendedForRecording = false
     private var action: (() -> Void)?
     private let enablesSystemRegistration: Bool
     private let defaults: UserDefaults
@@ -46,6 +75,7 @@ final class GlobalHotKeyManager: NSObject, ObservableObject {
     /// Called once at launch, independent of which window or menu appears first.
     func register(action: @escaping () -> Void) {
         self.action = action
+        isSuspendedForRecording = false
         guard enablesSystemRegistration else { return }
 
         guard hotKey == nil else {
@@ -59,6 +89,7 @@ final class GlobalHotKeyManager: NSObject, ObservableObject {
 
     /// Re-attempts registration after a shortcut collision or transient Carbon error.
     func retry() {
+        isSuspendedForRecording = false
         guard enablesSystemRegistration else { return }
         guard action != nil else {
             registrationState = .notRegistered
@@ -72,7 +103,9 @@ final class GlobalHotKeyManager: NSObject, ObservableObject {
 
     /// Removes the Carbon registration while retaining the action for a later retry.
     func unregister() {
+        isSuspendedForRecording = false
         removeHotKeyRegistration()
+        removeEventHandlerRegistration()
         registrationState = .notRegistered
         errorMessage = nil
     }
@@ -82,6 +115,7 @@ final class GlobalHotKeyManager: NSObject, ObservableObject {
     /// message is returned for the recorder to show.
     @discardableResult
     func updateShortcut(_ newShortcut: HotKeyShortcut?) -> String? {
+        isSuspendedForRecording = false
         let previous = shortcut
         shortcut = newShortcut
         guard enablesSystemRegistration, action != nil else {
@@ -103,10 +137,12 @@ final class GlobalHotKeyManager: NSObject, ObservableObject {
 
     /// Releases the shortcut so the recorder can receive the same key press.
     func suspendForRecording() {
+        isSuspendedForRecording = true
         removeHotKeyRegistration()
     }
 
     func resumeAfterRecording() {
+        isSuspendedForRecording = false
         guard enablesSystemRegistration, action != nil, hotKey == nil else { return }
         performRegistration()
     }
@@ -126,33 +162,55 @@ final class GlobalHotKeyManager: NSObject, ObservableObject {
                 eventClass: OSType(kEventClassKeyboard),
                 eventKind: UInt32(kEventHotKeyPressed)
             )
+            let box = HotKeyCallbackBox(manager: self)
+            let retainedPointer = Unmanaged.passRetained(box).toOpaque()
+            var installedHandler: EventHandlerRef?
 
             let handlerStatus = InstallEventHandler(
                 GetApplicationEventTarget(),
-                { _, _, userData in
-                    guard let userData else {
-                        return noErr
+                { _, theEvent, userData in
+                    guard let theEvent, let userData else {
+                        return OSStatus(eventNotHandledErr)
                     }
 
-                    let manager = Unmanaged<GlobalHotKeyManager>
+                    var hotKeyID = EventHotKeyID()
+                    let parameterStatus = GetEventParameter(
+                        theEvent,
+                        EventParamName(kEventParamDirectObject),
+                        EventParamType(typeEventHotKeyID),
+                        nil,
+                        MemoryLayout<EventHotKeyID>.size,
+                        nil,
+                        &hotKeyID
+                    )
+                    guard parameterStatus == noErr,
+                          hotKeyID.signature == OSType(0x434C5044),
+                          hotKeyID.id == 1 else {
+                        return OSStatus(eventNotHandledErr)
+                    }
+
+                    let box = Unmanaged<HotKeyCallbackBox>
                         .fromOpaque(userData)
                         .takeUnretainedValue()
-                    Task { @MainActor [weak manager] in
-                        manager?.invokeAction()
-                    }
+                    box.dispatchIfValid()
                     return noErr
                 },
                 1,
                 &eventType,
-                Unmanaged.passUnretained(self).toOpaque(),
-                &eventHandler
+                retainedPointer,
+                &installedHandler
             )
 
-            guard handlerStatus == noErr else {
+            guard handlerStatus == noErr, let installedHandler else {
+                box.invalidate()
+                Unmanaged<HotKeyCallbackBox>.fromOpaque(retainedPointer).release()
                 eventHandler = nil
                 reportFailure(handlerStatus)
                 return
             }
+
+            eventHandler = installedHandler
+            callbackBoxPointer = retainedPointer
         }
 
         let hotKeyID = EventHotKeyID(
@@ -178,7 +236,12 @@ final class GlobalHotKeyManager: NSObject, ObservableObject {
         errorMessage = nil
     }
 
-    private func invokeAction() {
+    fileprivate func invokeAction() {
+        guard !isSuspendedForRecording,
+              hotKey != nil,
+              registrationState == .registered else {
+            return
+        }
         action?()
     }
 
@@ -195,6 +258,23 @@ final class GlobalHotKeyManager: NSObject, ObservableObject {
         if let hotKey {
             UnregisterEventHotKey(hotKey)
             self.hotKey = nil
+        }
+    }
+
+    private func removeEventHandlerRegistration() {
+        let handler = eventHandler
+        let pointer = callbackBoxPointer
+        eventHandler = nil
+        callbackBoxPointer = nil
+        if let pointer {
+            let unmanaged = Unmanaged<HotKeyCallbackBox>.fromOpaque(pointer)
+            unmanaged.takeUnretainedValue().invalidate()
+            if let handler {
+                RemoveEventHandler(handler)
+            }
+            unmanaged.release()
+        } else if let handler {
+            RemoveEventHandler(handler)
         }
     }
 
@@ -223,7 +303,14 @@ final class GlobalHotKeyManager: NSObject, ObservableObject {
         if let hotKey {
             UnregisterEventHotKey(hotKey)
         }
-        if let eventHandler {
+        if let callbackBoxPointer {
+            let unmanaged = Unmanaged<HotKeyCallbackBox>.fromOpaque(callbackBoxPointer)
+            unmanaged.takeUnretainedValue().invalidate()
+            if let eventHandler {
+                RemoveEventHandler(eventHandler)
+            }
+            unmanaged.release()
+        } else if let eventHandler {
             RemoveEventHandler(eventHandler)
         }
     }

@@ -25,6 +25,7 @@ struct CapturePrivacyRules: Sendable, Equatable {
         "Pasteboard generator type",
         "net.antelle.keeweb"
     ]
+    private static let lowercasedMarkerTypes: Set<String> = Set(markerTypes.map { $0.lowercased() })
     /// nspasteboard.org: the bundle identifier of the app that wrote the data.
     static let sourceType = "org.nspasteboard.source"
 
@@ -36,16 +37,37 @@ struct CapturePrivacyRules: Sendable, Equatable {
 
     static let disabled = CapturePrivacyRules(skipsMarkedContent: false)
 
+    static func isMarkerType(_ type: String) -> Bool {
+        lowercasedMarkerTypes.contains(type.lowercased())
+    }
+
+    func matchedMarker(in types: [String]) -> String? {
+        guard skipsMarkedContent else { return nil }
+        return types.first(where: Self.isMarkerType)
+    }
+
     func skipReason(types: [String], declaredSource: String?) -> CaptureSkipReason? {
-        if skipsMarkedContent, let marker = types.first(where: Self.markerTypes.contains) {
+        if let marker = matchedMarker(in: types) {
             return .markedContent(marker)
         }
         let trimmedSource = declaredSource?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let source = trimmedSource?.isEmpty == false ? trimmedSource : frontmostBundleIdentifier
-        if let source, ignoredBundleIdentifiers.contains(source) {
+        let trimmedFrontmost = frontmostBundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = trimmedSource?.isEmpty == false
+            ? trimmedSource
+            : (trimmedFrontmost?.isEmpty == false ? trimmedFrontmost : nil)
+        if let source, matchesIgnoredBundleIdentifier(source) {
             return .ignoredApplication(source)
         }
         return nil
+    }
+
+    private func matchesIgnoredBundleIdentifier(_ candidate: String) -> Bool {
+        let candidateLower = candidate.lowercased()
+        return ignoredBundleIdentifiers.contains { ignored in
+            let ignoredLower = ignored.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !ignoredLower.isEmpty else { return false }
+            return candidateLower == ignoredLower || candidateLower.hasPrefix(ignoredLower + ".")
+        }
     }
 }
 
@@ -96,14 +118,16 @@ final class CapturePrivacySettings: ObservableObject {
 
     func ignore(bundleIdentifier: String) {
         let identifier = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ownIdentifier = Bundle.main.bundleIdentifier
         guard !identifier.isEmpty,
-              identifier != Bundle.main.bundleIdentifier,
-              !ignoredBundleIdentifiers.contains(identifier) else { return }
+              ownIdentifier.map({ $0.caseInsensitiveCompare(identifier) != .orderedSame }) ?? true,
+              !ignoredBundleIdentifiers.contains(where: { $0.caseInsensitiveCompare(identifier) == .orderedSame }) else { return }
         update(ignoredBundleIdentifiers + [identifier])
     }
 
     func stopIgnoring(bundleIdentifier: String) {
-        update(ignoredBundleIdentifiers.filter { $0 != bundleIdentifier })
+        let target = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        update(ignoredBundleIdentifiers.filter { $0.caseInsensitiveCompare(target) != .orderedSame })
     }
 
     func restoreDefaultIgnoredApplications() {

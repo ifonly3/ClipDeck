@@ -2,7 +2,12 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -32,7 +37,10 @@ jobs:
       - name: Validate packaging files
         run: |
           bash -n script/*.sh
+          command -v shellcheck >/dev/null && shellcheck script/*.sh || true
           plutil -lint script/ClipDeck-Info.plist
+          plutil -lint script/ClipDeck-AppStore.entitlements script/PrivacyInfo.xcprivacy
+          plutil -lint Sources/ClipDeck/Resources/*.lproj/*.strings
 
       - name: Package and verify localized app bundle
         run: |
@@ -48,3 +56,17 @@ jobs:
             test -f "$APP_PATH/Contents/Resources/$LOCALIZATION.lproj/InfoPlist.strings"
           done
           codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+
+      # The App Store variant compiles different code (-DAPP_STORE), so it
+      # gets its own warnings-as-errors build.
+      - name: Build App Store variant with warnings as errors
+        run: swift build -c release -Xswiftc -DAPP_STORE -Xswiftc -warnings-as-errors
+
+      - name: Package and verify universal App Store bundle
+        run: |
+          set -euo pipefail
+          PACKAGE_ROOT="$(mktemp -d "${RUNNER_TEMP}/clipdeck-ci-app-store.XXXXXX")"
+          APP_PATH="${PACKAGE_ROOT}/ClipDeck.app"
+          CLIPDECK_APP_STORE=1 CLIPDECK_UNIVERSAL=1 ./script/package_app.sh release "$APP_PATH"
+          ./script/check_app_store_bundle.sh "$APP_PATH"
+          lipo -archs "$APP_PATH/Contents/MacOS/ClipDeck"

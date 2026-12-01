@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Darwin
 import Foundation
 
 @MainActor
@@ -11,17 +12,20 @@ private final class ClipboardUndoAction: NSObject {
 
     let operation: Operation
     let item: ClipboardItem
+    let isRedo: Bool
     weak var undoManager: UndoManager?
     weak var store: ClipboardStore?
 
     init(
         operation: Operation,
         item: ClipboardItem,
+        isRedo: Bool,
         undoManager: UndoManager,
         store: ClipboardStore
     ) {
         self.operation = operation
         self.item = item
+        self.isRedo = isRedo
         self.undoManager = undoManager
         self.store = store
     }
@@ -61,6 +65,7 @@ private final class ClipboardCaptureEvent {
     var warnings: [CaptureWarningSlot: String] = [:]
     var imageSignatures: [Int: Data] = [:]
     var pendingImageIndexes = Set<Int>()
+    var sourceAppBundleIdentifier: String?
     var isFilesOnly = false
     var isDeleted = false
 
@@ -202,6 +207,7 @@ final class ClipboardStore: NSObject, ObservableObject {
     private let imageProcessor: any ImageProcessing
     private let configuration: Configuration
     private let frontmostApplicationIdentifier: @MainActor () -> String?
+    private let readPasteboardAccess: @MainActor (NSPasteboard) -> PasteboardAccess
 
     private var lastChangeCount: Int
     // The timer is created and mutated on MainActor; unsafe isolation only lets
@@ -218,6 +224,7 @@ final class ClipboardStore: NSObject, ObservableObject {
     private var captureEpoch = 0
     private var captureEvents: [Int: ClipboardCaptureEvent] = [:]
     private var undoActions: [ClipboardUndoAction] = []
+    private var lastCopiedGeneration: UInt64 = 0
 
     init(
         pasteboard: NSPasteboard = .general,
@@ -228,6 +235,7 @@ final class ClipboardStore: NSObject, ObservableObject {
         imageProcessor: any ImageProcessing = ImageProcessor(),
         configuration: Configuration = .default,
         privacySettings: CapturePrivacySettings? = nil,
+        pasteboardAccess: @escaping @MainActor (NSPasteboard) -> PasteboardAccess = PasteboardAccess.current(for:),
         frontmostApplicationIdentifier: @escaping @MainActor () -> String? = {
             NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         }
@@ -239,6 +247,7 @@ final class ClipboardStore: NSObject, ObservableObject {
         self.configuration = configuration
         self.privacySettings = privacySettings ?? CapturePrivacySettings(defaults: userDefaults)
         self.frontmostApplicationIdentifier = frontmostApplicationIdentifier
+        self.readPasteboardAccess = pasteboardAccess
         self.lastChangeCount = pasteboard.changeCount
         self.isMonitoring = userDefaults.object(forKey: monitoringDefaultsKey) as? Bool ?? true
         self.accessStatus = nil
@@ -276,8 +285,25 @@ final class ClipboardStore: NSObject, ObservableObject {
     }
 
     /// Whitespace-separated terms must all match, in any order.
-    func filteredItems(matching query: String) -> [ClipboardItem] {
-        ClipboardSearchQuery(query).filter(items)
+    func filteredItems(
+        matching query: String,
+        category: ClipboardCategoryFilter = .all
+    ) -> [ClipboardItem] {
+        let categoryFiltered = category == .all ? items : items.filter(category.matches)
+        return ClipboardSearchQuery(query).filter(categoryFiltered)
+    }
+
+    @discardableResult
+    func togglePin(_ item: ClipboardItem) -> Bool {
+        guard let index = items.firstIndex(where: { $0.id == item.id }) else {
+            return false
+        }
+        let updatedItem = items[index].settingPinned(!items[index].isPinned)
+        var updated = items
+        updated[index] = updatedItem
+        updated.sort(by: Self.isOrderedBefore)
+        items = trimmedHistory(from: updated)
+        return updatedItem.isPinned
     }
 
     @discardableResult
@@ -304,7 +330,11 @@ final class ClipboardStore: NSObject, ObservableObject {
         }
         let recoverySnapshot = PasteboardRecoverySnapshot.capture(
             from: pasteboard,
-            maximumBytes: configuration.maximumPasteboardRecoveryBytes
+            access: currentPasteboardAccess,
+            maximumBytes: configuration.maximumPasteboardRecoveryBytes,
+            privacy: currentPrivacyRules(),
+            maximumItems: configuration.maximumFileReferenceCount,
+            maximumTextBytes: configuration.maximumTextBytes
         )
         guard pasteboard.changeCount == recoverySnapshot.sourceChangeCount else {
             setCaptureWarning(
@@ -349,13 +379,15 @@ final class ClipboardStore: NSObject, ObservableObject {
         setCaptureWarning(nil)
         lastChangeCount = completedChangeCount
         resetReadRetryState()
+        lastCopiedGeneration &+= 1
+        let generation = lastCopiedGeneration
         lastCopiedItemID = item.id
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-            guard self?.lastCopiedItemID == item.id else {
+            guard let self, self.lastCopiedGeneration == generation else {
                 return
             }
-            self?.lastCopiedItemID = nil
+            self.lastCopiedItemID = nil
         }
 
         return true
@@ -391,22 +423,33 @@ final class ClipboardStore: NSObject, ObservableObject {
 
     /// Puts an item back by capture time, so newer items that arrived after it
     /// was deleted stay above it. A newer copy of the same content wins.
-    func restore(_ item: ClipboardItem) {
+    @discardableResult
+    func restore(_ item: ClipboardItem) -> Bool {
         for event in captureEvents.values where event.id == item.id { event.isDeleted = false }
         var updatedItems = items
         if updatedItems.contains(where: {
-            $0.id != item.id && $0.hasSameContent(as: item) && !Self.isOrderedBefore(item, $0)
+            $0.id != item.id && $0.hasSameContent(as: item) && !Self.isNewer(item, than: $0)
         }) {
-            return
+            return false
         }
-        updatedItems.removeAll { $0.id == item.id || $0.hasSameContent(as: item) }
-        let position = updatedItems.firstIndex { Self.isOrderedBefore(item, $0) } ?? updatedItems.endIndex
-        updatedItems.insert(item, at: position)
+        let preservedPin = updatedItems.first(where: { $0.hasSameContent(as: item) })?.isPinned ?? false
+        let restoredItem = preservedPin && !item.isPinned ? item.settingPinned(true) : item
+        updatedItems.removeAll { $0.id == restoredItem.id || $0.hasSameContent(as: restoredItem) }
+        let position = updatedItems.firstIndex { Self.isOrderedBefore(restoredItem, $0) } ?? updatedItems.endIndex
+        updatedItems.insert(restoredItem, at: position)
         items = trimmedHistory(from: updatedItems)
+        return items.contains { $0.id == restoredItem.id }
     }
 
-    /// Newest first; equal timestamps fall back to a stable identifier order.
+    /// Pinned items first, then newest capture time first; equal timestamps fall back to stable IDs.
     private static func isOrderedBefore(_ lhs: ClipboardItem, _ rhs: ClipboardItem) -> Bool {
+        if lhs.isPinned != rhs.isPinned {
+            return lhs.isPinned && !rhs.isPinned
+        }
+        return isNewer(lhs, than: rhs)
+    }
+
+    private static func isNewer(_ lhs: ClipboardItem, than rhs: ClipboardItem) -> Bool {
         lhs.capturedAt == rhs.capturedAt
             ? lhs.id.uuidString < rhs.id.uuidString
             : lhs.capturedAt > rhs.capturedAt
@@ -417,6 +460,10 @@ final class ClipboardStore: NSObject, ObservableObject {
         item: ClipboardItem,
         undoManager: UndoManager
     ) {
+        undoActions.removeAll {
+            $0.undoManager == nil
+                || (!undoManager.isUndoing && !undoManager.isRedoing && $0.isRedo && $0.undoManager === undoManager)
+        }
         // Compatibility rasters are rebuilt on demand, so undo keeps originals only.
         let retainedItem = item.hasRebuildableData ? item.droppingRebuildableData() : item
         guard configuration.maximumUndoItemCount > 0,
@@ -432,6 +479,7 @@ final class ClipboardStore: NSObject, ObservableObject {
         let action = ClipboardUndoAction(
             operation: operation,
             item: retainedItem,
+            isRedo: undoManager.isUndoing,
             undoManager: undoManager,
             store: self
         )
@@ -458,8 +506,9 @@ final class ClipboardStore: NSObject, ObservableObject {
 
         switch action.operation {
         case .restore:
-            restore(action.item)
-            registerHistoryUndo(operation: .delete, item: action.item, undoManager: undoManager)
+            if restore(action.item) {
+                registerHistoryUndo(operation: .delete, item: action.item, undoManager: undoManager)
+            }
         case .delete:
             delete(action.item)
             registerHistoryUndo(operation: .restore, item: action.item, undoManager: undoManager)
@@ -492,6 +541,7 @@ final class ClipboardStore: NSObject, ObservableObject {
         lastChangeCount = pasteboard.changeCount
         resetReadRetryState()
         items = []
+        lastCopiedGeneration &+= 1
         lastCopiedItemID = nil
         setCaptureWarning(nil)
         isClearConfirmationPresented = false
@@ -533,20 +583,30 @@ final class ClipboardStore: NSObject, ObservableObject {
         consumeSnapshot(result, requestedChangeCount: changeCount)
     }
 
-    private func snapshotLimits() -> PasteboardSnapshotReader.Limits {
+    private func currentPrivacyRules() -> CapturePrivacyRules {
         var privacy = privacySettings.rules
         if !privacy.ignoredBundleIdentifiers.isEmpty {
             privacy.frontmostBundleIdentifier = frontmostApplicationIdentifier()
         }
-        return .init(
+        return privacy
+    }
+
+    private func snapshotLimits() -> PasteboardSnapshotReader.Limits {
+        .init(
             maximumBytes: configuration.maximumImageSnapshotBytes,
             maximumItems: configuration.maximumFileReferenceCount,
             maximumImageCandidates: configuration.maximumSnapshotCandidateCount,
             maximumImageBytes: max(0, min(configuration.maximumImageSnapshotBytes,
                 configuration.maximumPendingImageCaptureBytes - pendingImageCaptureBytes)),
             maximumTextBytes: configuration.maximumTextBytes,
-            privacy: privacy
+            privacy: currentPrivacyRules(),
+            access: currentPasteboardAccess
         )
+    }
+
+    /// Read on each use: the user can change the setting while ClipDeck runs.
+    private var currentPasteboardAccess: PasteboardAccess {
+        readPasteboardAccess(pasteboard)
     }
 
     private func consumeSnapshot(_ outcome: PasteboardSnapshotOutcome, requestedChangeCount: Int) {
@@ -580,6 +640,9 @@ final class ClipboardStore: NSObject, ObservableObject {
         let event = ClipboardCaptureEvent(
             changeCount: changeCount, epoch: captureEpoch, sequence: latestCaptureSequence
         )
+        event.sourceAppBundleIdentifier = Self.sanitizedSourceBundleIdentifier(
+            frontmostApplicationIdentifier()
+        )
         captureEvents[changeCount] = event
         captureEvents = captureEvents.filter {
             $0.key == changeCount || !$0.value.pendingImageIndexes.isEmpty
@@ -587,10 +650,27 @@ final class ClipboardStore: NSObject, ObservableObject {
         return event
     }
 
+    private static func sanitizedSourceBundleIdentifier(_ rawValue: String?) -> String? {
+        guard let trimmed = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.count <= 255,
+              !trimmed.contains(where: \.isWhitespace) else {
+            return nil
+        }
+        if let ownIdentifier = Bundle.main.bundleIdentifier,
+           ownIdentifier.caseInsensitiveCompare(trimmed) == .orderedSame {
+            return nil
+        }
+        return trimmed
+    }
+
     private func consume(_ snapshot: PasteboardSnapshot) {
         let changeCount = snapshot.changeCount
         if retryChangeCount != changeCount { resetReadRetryState() }
         let event = prepareEvent(changeCount: changeCount)
+        if let declaredSource = Self.sanitizedSourceBundleIdentifier(snapshot.declaredSourceBundleIdentifier) {
+            event.sourceAppBundleIdentifier = declaredSource
+        }
 
         if snapshot.tooManyItems {
             lastChangeCount = max(lastChangeCount, changeCount)
@@ -606,7 +686,7 @@ final class ClipboardStore: NSObject, ObservableObject {
         event.isFilesOnly = !fileSources.isEmpty && fileSources.count == snapshot.items.count
         var parsedFiles: [(Int, [URL])] = []
         for source in fileSources {
-            if let urls = fileURLs(from: source), !urls.isEmpty {
+            if let urls = fileURLs(from: source, itemCount: snapshot.items.count), !urls.isEmpty {
                 parsedFiles.append((source.index, urls))
             } else {
                 failures.append(.files)
@@ -620,16 +700,27 @@ final class ClipboardStore: NSObject, ObservableObject {
                     Int64(configuration.maximumFileReferenceCount)
                 )
             } else {
+                var resolvedFiles: [(Int, ClipboardFileList)] = []
                 for (index, urls) in parsedFiles {
-                    guard let files = ClipboardFileList(urls: urls) else { continue }
-                    event.parts[index] = .files(files)
-                    // Public file URLs replay native Finder copy semantics. File
-                    // contents and auxiliary file thumbnails are never read.
-                    event.originals[index] = nil
-                    event.warnings[.item(index)] = nil
+                    if let files = ClipboardFileList(urls: urls) {
+                        resolvedFiles.append((index, files))
+                    } else {
+                        failures.append(.files)
+                        break
+                    }
+                }
+                if failures.isEmpty {
+                    for (index, files) in resolvedFiles {
+                        event.parts[index] = .files(files)
+                        // Public file URLs replay native Finder copy semantics. File
+                        // contents and auxiliary file thumbnails are never read.
+                        event.originals[index] = nil
+                        event.warnings[.item(index)] = nil
+                    }
                 }
             }
-        } else {
+        }
+        if !failures.isEmpty {
             // A file group is atomic: never silently restore only some files.
             for source in fileSources {
                 event.parts[source.index] = nil
@@ -652,9 +743,15 @@ final class ClipboardStore: NSObject, ObservableObject {
             } ?? false
 
             if !imageTypes.isEmpty {
+                let imageText: String? = if let text, text.isEmpty,
+                    !source.types.contains(PasteboardSnapshotReader.plainText) {
+                    nil
+                } else {
+                    text
+                }
                 if !candidates.isEmpty {
                     if event.imageSignatures[source.index] != source.imageSignature {
-                        scheduleImage(source, candidates: candidates, text: text, event: event)
+                        scheduleImage(source, candidates: candidates, text: imageText, event: event)
                     } else if !event.pendingImageIndexes.contains(source.index),
                               event.parts[source.index] == nil,
                               source.unreadableTypes.contains(where: PasteboardSnapshotReader.isImageType) {
@@ -662,13 +759,13 @@ final class ClipboardStore: NSObject, ObservableObject {
                     }
                 } else if source.unreadableTypes.contains(where: PasteboardSnapshotReader.isImageType) {
                     failures.append(.image)
-                    if let text {
-                        resolveText(text, source: source, event: event)
+                    if let imageText {
+                        resolveText(imageText, source: source, event: event)
                         event.warnings[slot] = L10n.string("图片暂不可读取，已保留可读取的文字。")
                     }
                 } else {
                     event.warnings[slot] = snapshotSizeWarning(snapshot)
-                    if let text { resolveText(text, source: source, event: event) }
+                    if let imageText { resolveText(imageText, source: source, event: event) }
                 }
             } else if let text {
                 resolveText(text, source: source, event: event)
@@ -688,12 +785,14 @@ final class ClipboardStore: NSObject, ObservableObject {
             }
         }
 
+        var retryScheduled = false
         if let failure = failures.first {
             if registerReadFailureAndShouldRetry(changeCount: changeCount) {
+                retryScheduled = true
                 event.warnings[.readFailure] = failure.retryMessage
             } else {
                 lastChangeCount = max(lastChangeCount, changeCount)
-                event.warnings[.readFailure] = failure.finalMessage
+                event.warnings[.readFailure] = finalReadFailureMessage(failure.finalMessage)
             }
             if event.sequence == latestCaptureSequence { setCaptureWarning(event.warnings[.readFailure]) }
         } else {
@@ -704,7 +803,7 @@ final class ClipboardStore: NSObject, ObservableObject {
                 setCaptureWarning(event.orderedWarnings.first)
             }
         }
-        publish(event)
+        publish(event, isRetrying: retryScheduled)
         refreshAccessStatus()
     }
 
@@ -736,12 +835,17 @@ final class ClipboardStore: NSObject, ObservableObject {
     /// URL must keep pasting as an image in apps that prefer text.
     private static func imageOriginal(
         for image: ClipboardImage,
-        source: PasteboardItemSnapshot
+        source: PasteboardItemSnapshot,
+        maximumTextBytes: Int
     ) -> ClipboardRepresentationItem {
         let imageEntries = [ClipboardRepresentationItem.Entry(type: image.pasteboardType.rawValue, data: image.data)]
             + image.derivedRepresentations.map {
                 ClipboardRepresentationItem.Entry(type: $0.type.rawValue, data: $0.data, isRebuildable: true)
             }
+        let textBoundedTypes: Set<String> = [
+            PasteboardSnapshotReader.plainText,
+            NSPasteboard.PasteboardType.URL.rawValue
+        ]
         var entries: [ClipboardRepresentationItem.Entry] = []
         var insertedImage = false
         for type in source.types {
@@ -751,6 +855,9 @@ final class ClipboardStore: NSObject, ObservableObject {
                     insertedImage = true
                 }
             } else if let data = source.representations[type] {
+                if textBoundedTypes.contains(type), data.count > maximumTextBytes {
+                    continue
+                }
                 entries.append(.init(type: type, data: data))
             }
         }
@@ -765,13 +872,21 @@ final class ClipboardStore: NSObject, ObservableObject {
         event: ClipboardCaptureEvent
     ) {
         let slot = CaptureWarningSlot.item(source.index)
+        let imageText: String? = if let text, text.isEmpty,
+            !source.types.contains(PasteboardSnapshotReader.plainText) {
+            nil
+        } else {
+            text
+        }
         guard !event.pendingImageIndexes.contains(source.index) else { return }
         guard captureTasks.count < configuration.maximumPendingImageCaptures else {
+            if let imageText { resolveText(imageText, source: source, event: event) }
             event.warnings[slot] = L10n.string("图片处理队列已满，本次未记录。")
             return
         }
-        let byteCount = source.byteCount
+        let byteCount = candidates.reduce(0) { $0 + $1.data.count }
         guard byteCount <= configuration.maximumPendingImageCaptureBytes - pendingImageCaptureBytes else {
+            if let imageText { resolveText(imageText, source: source, event: event) }
             event.warnings[slot] = L10n.string("图片处理队列内存已满，本次未记录。")
             return
         }
@@ -798,12 +913,16 @@ final class ClipboardStore: NSObject, ObservableObject {
                 guard !Task.isCancelled, self.isMonitoring, event.epoch == self.captureEpoch else { return }
                 switch result {
                 case .success(let processed):
-                    guard let image = ClipboardImage(processed: processed, textRepresentation: text) else {
+                    guard let image = ClipboardImage(processed: processed, textRepresentation: imageText) else {
                         failure = .thumbnailCreationFailed
                         continue
                     }
                     event.parts[source.index] = .image(image)
-                    event.originals[source.index] = Self.imageOriginal(for: image, source: source)
+                    event.originals[source.index] = Self.imageOriginal(
+                        for: image,
+                        source: source,
+                        maximumTextBytes: self.configuration.maximumTextBytes
+                    )
                     event.warnings[slot] = nil
                     event.pendingImageIndexes.remove(source.index)
                     self.publish(event)
@@ -817,8 +936,8 @@ final class ClipboardStore: NSObject, ObservableObject {
                 case .failure(let value): failure = value
                 }
             }
-            if let text {
-                self.resolveText(text, source: source, event: event)
+            if let imageText {
+                self.resolveText(imageText, source: source, event: event)
                 event.warnings[slot] = L10n.string("图片无法解析，已保留可读取的文字和文字格式。")
             } else {
                 event.warnings[slot] = self.warningMessage(for: failure)
@@ -837,7 +956,7 @@ final class ClipboardStore: NSObject, ObservableObject {
         }
     }
 
-    private func publish(_ event: ClipboardCaptureEvent) {
+    private func publish(_ event: ClipboardCaptureEvent, isRetrying: Bool = false) {
         guard event.epoch == captureEpoch, !event.isDeleted else { return }
         enforceEventBudget(event)
         guard event.pendingImageIndexes.isEmpty else { return }
@@ -865,9 +984,19 @@ final class ClipboardStore: NSObject, ObservableObject {
         }
         let warning = event.orderedWarnings.joined(separator: "\n")
         let item = ClipboardItem(
-            id: event.id, parts: parts, originalItems: originals,
-            captureNote: warning.isEmpty ? nil : warning, copiedAt: event.capturedAt
+            id: event.id,
+            parts: parts,
+            originalItems: originals,
+            captureNote: warning.isEmpty ? nil : warning,
+            copiedAt: event.capturedAt,
+            sourceAppBundleIdentifier: event.sourceAppBundleIdentifier
         )
+        let retrying = isRetrying || retryChangeCount == event.changeCount
+        if retrying,
+           !items.contains(where: { $0.id == event.id }),
+           items.contains(where: { $0.id != event.id && $0.hasSameContent(as: item) }) {
+            return
+        }
         if let id = insert(item) { event.id = id }
     }
 
@@ -875,6 +1004,7 @@ final class ClipboardStore: NSObject, ObservableObject {
     /// fit without their rebuildable compatibility rasters; a part that still
     /// does not fit is left out with a visible note.
     private func enforceEventBudget(_ event: ClipboardCaptureEvent) {
+        let hadMultipleParts = event.parts.count > 1
         var retainedBytes = 0
         var rejected = Set<Int>()
         var fileIndexes = Set<Int>()
@@ -907,7 +1037,9 @@ final class ClipboardStore: NSObject, ObservableObject {
             event.parts[index] = nil
             event.originals[index] = nil
         }
-        let warning = L10n.string("部分内容超过历史内存上限，已保留可容纳的项目。")
+        let warning = event.parts.isEmpty && !hadMultipleParts
+            ? L10n.string("此条目超过历史内存上限，未记录。")
+            : L10n.string("部分内容超过历史内存上限，已保留可容纳的项目。")
         event.warnings[.memoryBudget] = warning
         if event.sequence == latestCaptureSequence { setCaptureWarning(warning) }
     }
@@ -926,19 +1058,29 @@ final class ClipboardStore: NSObject, ObservableObject {
         }
     }
 
-    private func fileURLs(from source: PasteboardItemSnapshot) -> [URL]? {
+    private func fileURLs(from source: PasteboardItemSnapshot, itemCount: Int) -> [URL]? {
+        if itemCount == 1, let legacy = legacyFileURLs(from: source), legacy.count > 1 {
+            return legacy
+        }
         for type in source.types where type != PasteboardSnapshotReader.legacyFiles
             && PasteboardSnapshotReader.isFileType(type) {
             guard let data = source.representations[type],
                   let value = String(data: data, encoding: .utf8) else { continue }
             if let url = URL(string: value), url.isFileURL { return [url] }
-            if value.hasPrefix("/") { return [URL(fileURLWithPath: value)] }
+            if value.hasPrefix("/") { return [URL(filePath: value, directoryHint: .inferFromPath)] }
         }
-        if let data = source.representations[PasteboardSnapshotReader.legacyFiles],
-           let paths = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String] {
-            return paths.map { URL(fileURLWithPath: $0) }
+        return legacyFileURLs(from: source)
+    }
+
+    private func legacyFileURLs(from source: PasteboardItemSnapshot) -> [URL]? {
+        guard let data = source.representations[PasteboardSnapshotReader.legacyFiles],
+              let paths = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String] else {
+            return nil
         }
-        return nil
+        let validPaths = paths.filter { !$0.isEmpty }
+        guard !validPaths.isEmpty else { return nil }
+        let limit = configuration.maximumFileReferenceCount + 1
+        return validPaths.prefix(limit).map { URL(filePath: $0, directoryHint: .inferFromPath) }
     }
 
     private func snapshotSizeWarning(_ snapshot: PasteboardSnapshot) -> String {
@@ -978,15 +1120,31 @@ final class ClipboardStore: NSObject, ObservableObject {
     }
 
     private func handlePasteboardMetadataReadFailure(changeCount: Int) {
+        if changeCount < lastChangeCount && changeCount != retryChangeCount {
+            return
+        }
+        if currentPasteboardAccess == .denied {
+            // Nothing was read. The access notice already says why, and a
+            // retry would be refused the same way.
+            lastChangeCount = max(lastChangeCount, changeCount)
+            resetReadRetryState()
+            return
+        }
         if registerReadFailureAndShouldRetry(changeCount: changeCount) {
             setCaptureWarning(L10n.string("暂时无法读取剪贴板类型；将自动重试。"))
         } else {
-            lastChangeCount = changeCount
-            setCaptureWarning(L10n.string("剪贴板连续多次读取失败，本次未记录。"))
+            lastChangeCount = max(lastChangeCount, changeCount)
+            setCaptureWarning(finalReadFailureMessage(L10n.string("剪贴板连续多次读取失败，本次未记录。")))
         }
     }
 
     private func registerReadFailureAndShouldRetry(changeCount: Int) -> Bool {
+        // When macOS asks before every read, a failed read most likely means the
+        // alert was declined, and a retry would only show the alert again.
+        guard currentPasteboardAccess == .allowed else {
+            resetReadRetryState()
+            return false
+        }
         if retryChangeCount == changeCount { readRetryAttemptCount += 1 }
         else { retryChangeCount = changeCount; readRetryAttemptCount = 1 }
         guard readRetryAttemptCount < configuration.maximumReadRetryAttempts else {
@@ -1001,20 +1159,43 @@ final class ClipboardStore: NSObject, ObservableObject {
         readRetryAttemptCount = 0
     }
 
+    /// The warning for a read that failed and won't be retried. In ask mode it
+    /// most likely failed because the alert was declined, not after retries.
+    private func finalReadFailureMessage(_ message: String) -> String {
+        guard currentPasteboardAccess == .asksEachTime else {
+            return message
+        }
+        return L10n.string("未能读取这次复制的内容，可能是 macOS 询问时没有允许，本次未记录。")
+    }
+
     @discardableResult
     private func insert(_ incoming: ClipboardItem) -> ClipboardItem.ID? {
         var updated = items
         updated.removeAll { $0.id == incoming.id }
         var id = incoming.id
+        var isPinned = incoming.isPinned
+        var sourceApp = incoming.sourceAppBundleIdentifier
         if let existing = updated.firstIndex(where: { $0.hasSameContent(as: incoming) }) {
             // Slow old image work must not demote a newer copy of the same data.
             guard updated[existing].capturedAt <= incoming.capturedAt else { return nil }
-            id = updated.remove(at: existing).id
+            let removed = updated.remove(at: existing)
+            id = removed.id
+            isPinned = isPinned || removed.isPinned
+            sourceApp = sourceApp ?? removed.sourceAppBundleIdentifier
         }
-        updated.append(ClipboardItem(
-            id: id, parts: incoming.parts, originalItems: incoming.originalItems,
-            captureNote: incoming.captureNote, copiedAt: incoming.capturedAt
-        ))
+        let merged: ClipboardItem
+        if id == incoming.id
+            && isPinned == incoming.isPinned
+            && sourceApp == incoming.sourceAppBundleIdentifier {
+            merged = incoming
+        } else {
+            merged = incoming.updatingMetadata(
+                id: id,
+                isPinned: isPinned,
+                sourceAppBundleIdentifier: sourceApp
+            )
+        }
+        updated.append(merged)
         updated.sort(by: Self.isOrderedBefore)
         items = trimmedHistory(from: updated)
         if !items.contains(where: { $0.id == id }) {
@@ -1024,14 +1205,23 @@ final class ClipboardStore: NSObject, ObservableObject {
         return id
     }
 
-    /// Keeps the newest items within the count and byte budgets. Before an
-    /// older image is evicted, its rebuildable compatibility rasters are
-    /// released instead, so far more images stay in history.
+    /// Keeps the newest items within the count and byte budgets. Pinned items
+    /// are protected from FIFO count eviction while still respecting the memory
+    /// budget. Before an older image is evicted, its rebuildable compatibility
+    /// rasters are released instead, so far more images stay in history.
     private func trimmedHistory(from sourceItems: [ClipboardItem]) -> [ClipboardItem] {
         var retained: [ClipboardItem] = []
         var bytes = 0
+        var unpinnedCount = 0
+        var pinnedCount = 0
+        let maximumPinnedCount = max(20, configuration.maximumItemCount)
+
         for item in sourceItems {
-            guard retained.count < configuration.maximumItemCount else { break }
+            if item.isPinned {
+                guard pinnedCount < maximumPinnedCount else { continue }
+            } else {
+                guard unpinnedCount < configuration.maximumItemCount else { continue }
+            }
             let remaining = configuration.maximumImageHistoryBytes - bytes
             var candidate = item
             if candidate.storageByteCount > remaining, candidate.hasRebuildableData {
@@ -1040,6 +1230,11 @@ final class ClipboardStore: NSObject, ObservableObject {
             guard candidate.storageByteCount <= remaining else { continue }
             bytes += candidate.storageByteCount
             retained.append(candidate)
+            if candidate.isPinned {
+                pinnedCount += 1
+            } else {
+                unpinnedCount += 1
+            }
         }
         return retained
     }
@@ -1126,39 +1321,31 @@ final class ClipboardStore: NSObject, ObservableObject {
             return false
         }
 
-        let legacyHistoryURL = supportDirectory
-            .appendingPathComponent("ClipDeck", isDirectory: true)
-            .appendingPathComponent("history.json", isDirectory: false)
-
-        guard fileManager.fileExists(atPath: legacyHistoryURL.path) else {
-            return true
-        }
+        let directory = supportDirectory.appendingPathComponent("ClipDeck", isDirectory: true)
+        let legacyHistoryURL = directory.appendingPathComponent("history.json", isDirectory: false)
 
         do {
             try fileManager.removeItem(at: legacyHistoryURL)
-            return true
+        } catch CocoaError.fileNoSuchFile {
+            // Already absent.
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileNoSuchFileError {
+            // Already absent.
+        } catch let error as POSIXError where error.code == .ENOENT {
+            // Already absent.
         } catch {
             return false
         }
+
+        directory.withUnsafeFileSystemRepresentation { path in
+            if let path {
+                _ = rmdir(path)
+            }
+        }
+        return true
     }
 
     private func refreshAccessStatus() {
-        let updatedStatus: String?
-        if #available(macOS 15.4, *) {
-            switch pasteboard.accessBehavior {
-            case .alwaysDeny:
-                updatedStatus = L10n.string(
-                    "系统已禁止 ClipDeck 读取剪贴板。请在“系统设置 > 隐私与安全性 > 剪贴板”中允许它。"
-                )
-            case .default, .ask, .alwaysAllow:
-                updatedStatus = nil
-            @unknown default:
-                updatedStatus = nil
-            }
-        } else {
-            updatedStatus = nil
-        }
-
+        let updatedStatus = currentPasteboardAccess.notice
         guard accessStatus != updatedStatus else {
             return
         }

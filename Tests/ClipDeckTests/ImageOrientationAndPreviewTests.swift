@@ -192,3 +192,21 @@ private func makePDFData(mediaBox: String, cropBox: String?, rotation: Int, firs
     pdf += "trailer\n<< /Size \(offsets.count) /Root 1 0 R >>\nstartxref\n\(crossReferenceOffset)\n%%EOF\n"
     return Data(pdf.utf8)
 }
+
+@Test func pdfCompatibilityPNGPreservesRetinaPointSize() async throws {
+    let pdfData = makePDFData(mediaBox: "0 0 120 80", cropBox: nil, rotation: 0)
+    let result = await ImageProcessor().process(
+        .init(typeIdentifier: UTType.pdf.identifier, data: pdfData)
+    )
+    let processed = try successfulImage(result)
+    let pngData = try #require(processed.additionalRepresentations[UTType.png.identifier])
+    let source = try #require(CGImageSourceCreateWithData(pngData as CFData, nil))
+    let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+    let properties = try #require(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+    let dpiWidth = try #require((properties[kCGImagePropertyDPIWidth] as? NSNumber)?.doubleValue)
+    let dpiHeight = try #require((properties[kCGImagePropertyDPIHeight] as? NSNumber)?.doubleValue)
+    #expect(image.width == 240)
+    #expect(image.height == 160)
+    #expect(abs(dpiWidth - 144.0) < 1.0)
+    #expect(abs(dpiHeight - 144.0) < 1.0)
+}

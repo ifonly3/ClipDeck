@@ -1,11 +1,21 @@
 import Combine
 import Foundation
+#if !APP_STORE
+import Security
+#endif
 import ServiceManagement
 
 /// Manages the native main-app login item and safely retires ClipDeck's old LaunchAgent.
 @MainActor
 final class LoginItemManager: ObservableObject {
+    #if !APP_STORE
     static let legacyLabel = "com.qiaoni.clipdeck.login"
+    #endif
+
+    private enum ErrorOrigin {
+        case native
+        case legacy
+    }
 
     @Published private(set) var status: SMAppService.Status
     @Published private(set) var errorMessage: String?
@@ -24,19 +34,49 @@ final class LoginItemManager: ObservableObject {
     }
 
     var canManageLoginItem: Bool {
-        Self.isRunningInstalledApplication
+        Self.isRunningInstalledApplication || isRegistered
     }
 
-    private static let legacyConfiguredKey =
-        "com.qiaoni.ClipDeck.nativeLoginItemConfigured"
     private static let desiredEnabledKey =
         "com.qiaoni.ClipDeck.desiredLoginItemEnabled"
-    private static let registeredVersionKey =
-        "com.qiaoni.ClipDeck.registeredLoginItemVersion"
     private static let installedApplicationPath = "/Applications/ClipDeck.app"
 
+    #if !APP_STORE
+    private static let legacyConfiguredKey =
+        "com.qiaoni.ClipDeck.nativeLoginItemConfigured"
+    private static let registeredVersionKey =
+        "com.qiaoni.ClipDeck.registeredLoginItemVersion"
+    private static let currentCodeSigningCDHash: String? = {
+        var currentCode: SecCode?
+        guard SecCodeCopySelf(SecCSFlags(), &currentCode) == errSecSuccess,
+              let currentCode else {
+            return nil
+        }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(currentCode, SecCSFlags(), &staticCode) == errSecSuccess,
+              let staticCode else {
+            return nil
+        }
+        var rawSigningInfo: CFDictionary?
+        guard SecCodeCopySigningInformation(
+                  staticCode,
+                  SecCSFlags(rawValue: kSecCSSigningInformation),
+                  &rawSigningInfo
+              ) == errSecSuccess,
+              let signingInfo = rawSigningInfo as? [CFString: Any],
+              let cdHash = signingInfo[kSecCodeInfoUnique] as? Data,
+              !cdHash.isEmpty else {
+            return nil
+        }
+        return cdHash.map { String(format: "%02x", $0) }.joined()
+    }()
+    #endif
+
     private let service: SMAppService
+    #if !APP_STORE
     private let fileManager: FileManager
+    private var errorOrigin: ErrorOrigin?
+    #endif
     private let defaults: UserDefaults
 
     init(
@@ -45,11 +85,20 @@ final class LoginItemManager: ObservableObject {
         defaults: UserDefaults = .standard
     ) {
         self.service = service
+        #if !APP_STORE
         self.fileManager = fileManager
+        #else
+        _ = fileManager
+        #endif
         self.defaults = defaults
         self.status = service.status
 
-        guard canManageLoginItem else {
+        guard Self.isRunningInstalledApplication else {
+            if isRegistered,
+               defaults.object(forKey: Self.desiredEnabledKey) != nil,
+               !desiredEnabled {
+                unregisterNativeService()
+            }
             return
         }
 
@@ -60,35 +109,65 @@ final class LoginItemManager: ObservableObject {
     /// Refreshes both native status and any interrupted legacy migration.
     func refresh() {
         refreshStatus()
-        guard canManageLoginItem else {
+        guard Self.isRunningInstalledApplication else {
+            if isRegistered,
+               defaults.object(forKey: Self.desiredEnabledKey) != nil,
+               !desiredEnabled {
+                unregisterNativeService()
+            }
             return
         }
         resumeMigrationOrReconcile()
     }
 
     func setEnabled(_ enabled: Bool) {
-        guard canManageLoginItem else {
-            errorMessage = L10n.string(
-                "请先把 ClipDeck 安装到“应用程序”文件夹，再设置登录时启动。"
-            )
-            return
+        refreshStatus()
+        if enabled {
+            guard Self.isRunningInstalledApplication else {
+                setError(
+                    L10n.string(
+                        "请先把 ClipDeck 安装到“应用程序”文件夹，再设置登录时启动。"
+                    ),
+                    origin: .native
+                )
+                return
+            }
+        } else {
+            guard Self.isRunningInstalledApplication || isRegistered else {
+                setError(
+                    L10n.string(
+                        "请先把 ClipDeck 安装到“应用程序”文件夹，再设置登录时启动。"
+                    ),
+                    origin: .native
+                )
+                return
+            }
         }
 
         defaults.set(enabled, forKey: Self.desiredEnabledKey)
+        #if !APP_STORE
         defaults.set(true, forKey: Self.legacyConfiguredKey)
+        #endif
         migrationMessage = nil
 
         if enabled {
             resumeMigrationOrReconcile()
         } else {
+            #if APP_STORE
+            unregisterNativeService()
+            #else
             let didDisableLegacy = disableValidatedLegacyLaunchAgentIfPresent()
             let legacyError = errorMessage
             unregisterNativeService()
-            if !didDisableLegacy {
-                errorMessage = legacyError ?? L10n.string(
-                    "无法关闭旧版启动项，请在系统设置的登录项中检查 ClipDeck。"
+            if !didDisableLegacy, errorMessage == nil {
+                setError(
+                    legacyError ?? L10n.string(
+                        "无法关闭旧版启动项，请在系统设置的登录项中检查 ClipDeck。"
+                    ),
+                    origin: .legacy
                 )
             }
+            #endif
         }
     }
 
@@ -96,6 +175,12 @@ final class LoginItemManager: ObservableObject {
         refreshStatus()
         if requiresApproval {
             openSystemSettings()
+            return
+        }
+        if !Self.isRunningInstalledApplication {
+            if isRegistered, !desiredEnabled {
+                setEnabled(false)
+            }
             return
         }
         resumeMigrationOrReconcile()
@@ -117,14 +202,21 @@ final class LoginItemManager: ObservableObject {
         // Launch at login is opt-in. Keep whatever is already in place: an
         // existing native registration, or a validated legacy LaunchAgent that
         // will be migrated. A fresh install starts with it off.
+        #if APP_STORE
+        defaults.set(isRegistered, forKey: Self.desiredEnabledKey)
+        #else
         var hasLegacyLaunchAgent = false
         if case .valid = validatedLegacyLaunchAgent() {
             hasLegacyLaunchAgent = true
         }
         defaults.set(isRegistered || hasLegacyLaunchAgent, forKey: Self.desiredEnabledKey)
+        #endif
     }
 
     private func resumeMigrationOrReconcile() {
+        #if APP_STORE
+        reconcileNativeService()
+        #else
         switch validatedLegacyLaunchAgent() {
         case .valid(let legacyURL):
             if desiredEnabled {
@@ -133,8 +225,8 @@ final class LoginItemManager: ObservableObject {
                 let didDisableLegacy = disableValidatedLegacyLaunchAgent(at: legacyURL)
                 let legacyError = errorMessage
                 unregisterNativeService()
-                if !didDisableLegacy {
-                    errorMessage = legacyError
+                if !didDisableLegacy, errorMessage == nil {
+                    setError(legacyError, origin: .legacy)
                 }
             }
         case .invalid:
@@ -143,11 +235,12 @@ final class LoginItemManager: ObservableObject {
             )
             reconcileNativeService()
             if errorMessage == nil {
-                errorMessage = legacyWarning
+                setError(legacyWarning, origin: .legacy)
             }
         case .missing:
             reconcileNativeService()
         }
+        #endif
     }
 
     private func reconcileNativeService() {
@@ -159,18 +252,23 @@ final class LoginItemManager: ObservableObject {
         }
 
         if requiresApproval {
-            errorMessage = L10n.string(
-                "需要在“系统设置 > 通用 > 登录项”中允许 ClipDeck。"
+            setError(
+                L10n.string("需要在“系统设置 > 通用 > 登录项”中允许 ClipDeck。"),
+                origin: .native
             )
             return
         }
 
         if isEnabled {
+            #if !APP_STORE
             if registeredVersion != currentBundleVersion {
                 refreshRegistrationForCurrentBuild()
             } else {
-                errorMessage = nil
+                setError(nil, origin: nil)
             }
+            #else
+            setError(nil, origin: nil)
+            #endif
             return
         }
 
@@ -180,13 +278,16 @@ final class LoginItemManager: ObservableObject {
     private func registerNativeService() {
         refreshStatus()
         if isEnabled {
+            #if !APP_STORE
             markRegistrationCurrent()
-            errorMessage = nil
+            #endif
+            setError(nil, origin: nil)
             return
         }
         if requiresApproval {
-            errorMessage = L10n.string(
-                "需要在“系统设置 > 通用 > 登录项”中允许 ClipDeck。"
+            setError(
+                L10n.string("需要在“系统设置 > 通用 > 登录项”中允许 ClipDeck。"),
+                origin: .native
             )
             return
         }
@@ -195,20 +296,29 @@ final class LoginItemManager: ObservableObject {
             try service.register()
             refreshStatus()
             if isEnabled {
+                #if !APP_STORE
                 markRegistrationCurrent()
-                errorMessage = nil
+                #endif
+                setError(nil, origin: nil)
             } else if requiresApproval {
-                errorMessage = L10n.string(
-                    "需要在“系统设置 > 通用 > 登录项”中允许 ClipDeck。"
+                setError(
+                    L10n.string("需要在“系统设置 > 通用 > 登录项”中允许 ClipDeck。"),
+                    origin: .native
                 )
             } else {
-                errorMessage = L10n.string("系统没有启用 ClipDeck 登录项，请稍后重试。")
+                setError(
+                    L10n.string("系统没有启用 ClipDeck 登录项，请稍后重试。"),
+                    origin: .native
+                )
             }
         } catch {
             refreshStatus()
-            errorMessage = L10n.string(
-                "无法启用登录时启动：%@",
-                error.localizedDescription
+            setError(
+                L10n.string(
+                    "无法启用登录时启动：%@",
+                    error.localizedDescription
+                ),
+                origin: .native
             )
         }
     }
@@ -216,29 +326,41 @@ final class LoginItemManager: ObservableObject {
     private func unregisterNativeService() {
         refreshStatus()
         guard isRegistered else {
+            #if !APP_STORE
             defaults.removeObject(forKey: Self.registeredVersionKey)
             if !isLegacyItemError(errorMessage) {
-                errorMessage = nil
+                setError(nil, origin: nil)
             }
+            #else
+            setError(nil, origin: nil)
+            #endif
             return
         }
 
         do {
             try service.unregister()
             refreshStatus()
+            #if !APP_STORE
             defaults.removeObject(forKey: Self.registeredVersionKey)
             if !isLegacyItemError(errorMessage) {
-                errorMessage = nil
+                setError(nil, origin: nil)
             }
+            #else
+            setError(nil, origin: nil)
+            #endif
         } catch {
             refreshStatus()
-            errorMessage = L10n.string(
-                "无法关闭登录时启动：%@",
-                error.localizedDescription
+            setError(
+                L10n.string(
+                    "无法关闭登录时启动：%@",
+                    error.localizedDescription
+                ),
+                origin: .native
             )
         }
     }
 
+    #if !APP_STORE
     /// Ad-hoc signatures have a changing designated requirement after updates.
     /// Re-register once per installed build so ServiceManagement follows the new binary.
     private func refreshRegistrationForCurrentBuild() {
@@ -249,19 +371,26 @@ final class LoginItemManager: ObservableObject {
             refreshStatus()
             guard isEnabled else {
                 if requiresApproval {
-                    errorMessage = L10n.string(
-                        "需要在“系统设置 > 通用 > 登录项”中允许 ClipDeck。"
+                    setError(
+                        L10n.string("需要在“系统设置 > 通用 > 登录项”中允许 ClipDeck。"),
+                        origin: .native
                     )
                 } else {
-                    errorMessage = L10n.string("更新登录项后系统未确认启用，请重试。")
+                    setError(
+                        L10n.string("更新登录项后系统未确认启用，请重试。"),
+                        origin: .native
+                    )
                 }
                 return
             }
             markRegistrationCurrent()
-            errorMessage = nil
+            setError(nil, origin: nil)
         } catch {
             refreshStatus()
-            errorMessage = L10n.string("更新登录项失败：%@", error.localizedDescription)
+            setError(
+                L10n.string("更新登录项失败：%@", error.localizedDescription),
+                origin: .native
+            )
         }
     }
 
@@ -309,18 +438,24 @@ final class LoginItemManager: ObservableObject {
         if !nativeWasEnabled {
             registerNativeService()
             guard isEnabled else {
-                errorMessage = L10n.string(
-                    "旧登录项仍然保留；%@",
-                    errorMessage ?? L10n.string("原生登录项尚未启用。")
+                setError(
+                    L10n.string(
+                        "旧登录项仍然保留；%@",
+                        errorMessage ?? L10n.string("原生登录项尚未启用。")
+                    ),
+                    origin: .legacy
                 )
                 return
             }
         } else if registeredVersion != currentBundleVersion {
             refreshRegistrationForCurrentBuild()
             guard isEnabled else {
-                errorMessage = L10n.string(
-                    "旧登录项仍然保留；%@",
-                    errorMessage ?? L10n.string("无法更新原生登录项。")
+                setError(
+                    L10n.string(
+                        "旧登录项仍然保留；%@",
+                        errorMessage ?? L10n.string("无法更新原生登录项。")
+                    ),
+                    origin: .legacy
                 )
                 return
             }
@@ -338,9 +473,12 @@ final class LoginItemManager: ObservableObject {
                 try? service.unregister()
                 refreshStatus()
             }
-            errorMessage = L10n.string(
-                "旧登录项仍然保留；无法卸载旧启动任务（错误码 %d）。",
-                bootoutResult.status
+            setError(
+                L10n.string(
+                    "旧登录项仍然保留；无法卸载旧启动任务（错误码 %d）。",
+                    bootoutResult.status
+                ),
+                origin: .legacy
             )
             return
         }
@@ -363,10 +501,13 @@ final class LoginItemManager: ObservableObject {
                     "，且旧任务恢复失败（错误码 %d）",
                     rollback.status
                 )
-            errorMessage = L10n.string(
-                "旧登录项仍然保留；无法完成安全迁移：%@%@",
-                error.localizedDescription,
-                rollbackSuffix
+            setError(
+                L10n.string(
+                    "旧登录项仍然保留；无法完成安全迁移：%@%@",
+                    error.localizedDescription,
+                    rollbackSuffix
+                ),
+                origin: .legacy
             )
             return
         }
@@ -378,7 +519,7 @@ final class LoginItemManager: ObservableObject {
         migrationMessage = L10n.string(
             "已迁移到 macOS 原生登录项，旧启动代理已卸载。"
         )
-        errorMessage = nil
+        setError(nil, origin: nil)
     }
 
     @discardableResult
@@ -387,8 +528,11 @@ final class LoginItemManager: ObservableObject {
         case .missing:
             return true
         case .invalid:
-            errorMessage = L10n.string(
-                "发现同名旧启动项但无法安全识别，请在系统设置中手动关闭。"
+            setError(
+                L10n.string(
+                    "发现同名旧启动项但无法安全识别，请在系统设置中手动关闭。"
+                ),
+                origin: .legacy
             )
             return false
         case .valid(let legacyURL):
@@ -403,9 +547,12 @@ final class LoginItemManager: ObservableObject {
             "gui/\(getuid())/\(Self.legacyLabel)"
         ])
         guard bootoutResult.status == 0 || legacyStatus != .enabled else {
-            errorMessage = L10n.string(
-                "无法卸载旧启动任务（错误码 %d）。",
-                bootoutResult.status
+            setError(
+                L10n.string(
+                    "无法卸载旧启动任务（错误码 %d）。",
+                    bootoutResult.status
+                ),
+                origin: .legacy
             )
             return false
         }
@@ -414,16 +561,34 @@ final class LoginItemManager: ObservableObject {
             try fileManager.removeItem(at: legacyURL)
             return true
         } catch {
-            errorMessage = L10n.string("无法删除旧启动项：%@", error.localizedDescription)
+            setError(
+                L10n.string("无法删除旧启动项：%@", error.localizedDescription),
+                origin: .legacy
+            )
             return false
         }
     }
+
+    #endif
 
     private func refreshStatus() {
         status = service.status
     }
 
+    private func setError(_ message: String?, origin: ErrorOrigin?) {
+        errorMessage = message
+        #if !APP_STORE
+        errorOrigin = message == nil ? nil : origin
+        #else
+        _ = origin
+        #endif
+    }
+
+    #if !APP_STORE
     private func isLegacyItemError(_ message: String?) -> Bool {
+        if errorOrigin == .legacy {
+            return message != nil
+        }
         guard let message else {
             return false
         }
@@ -443,6 +608,9 @@ final class LoginItemManager: ObservableObject {
         let buildVersion = Bundle.main.object(
             forInfoDictionaryKey: "CFBundleVersion"
         ) as? String ?? "0"
+        if let cdHash = Self.currentCodeSigningCDHash {
+            return "\(shortVersion)-\(buildVersion)-\(cdHash)"
+        }
         return "\(shortVersion)-\(buildVersion)"
     }
 
@@ -476,10 +644,24 @@ final class LoginItemManager: ObservableObject {
         }
         return LaunchctlResult(status: process.terminationStatus)
     }
+    #endif
 
     private static var isRunningInstalledApplication: Bool {
-        Bundle.main.bundleURL
+        let currentPath = Bundle.main.bundleURL
             .resolvingSymlinksInPath()
-            .standardizedFileURL.path == installedApplicationPath
+            .standardizedFileURL.path
+        #if APP_STORE
+        return currentPath == installedApplicationPath
+        #else
+        let userInstalledURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Applications/ClipDeck.app")
+        let userInstalledPath = userInstalledURL.standardizedFileURL.path
+        let resolvedUserInstalledPath = userInstalledURL
+            .resolvingSymlinksInPath()
+            .standardizedFileURL.path
+        return currentPath == installedApplicationPath
+            || currentPath == userInstalledPath
+            || currentPath == resolvedUserInstalledPath
+        #endif
     }
 }

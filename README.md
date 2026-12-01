@@ -25,7 +25,7 @@ ClipDeck 是一款 **macOS 原生、简洁、高效** 的剪贴板历史小程�
 - **一次复制，一条历史**：同次复制的多个项目按原顺序成组保存和恢复，不再拆成无法完整恢复的独立条目。
 - **Finder 文件与文件夹**：多选内容作为一条历史记录保存；ClipDeck 只保留引用，不读取或复制文件本体。
 - **鼠标与键盘都顺手**：按 `⌃⌥V` 随时唤起（可在设置中更换，再按一次即可关闭），单击选择、双击直接复制，也可使用 `↑` / `↓` 选择并按 `Return` 复制。
-- **菜单栏常驻**：显示最近八条内容；单击恢复，右侧详情按钮直接打开对应条目。
+- **菜单栏常驻**：原生菜单显示最近八条内容；单击或按 `⌘1`–`⌘8` 恢复，按住 `⌥` 可直接打开对应条目的详情。
 - **会话级隐私**：历史只保存在内存中，退出 ClipDeck 后自动清空，不写入磁盘、不上传；密码管理器等标记为机密或临时的内容不会记录，也可以按应用忽略。
 - **行为可控**：支持暂停记录、搜索、单条删除与撤销、清空确认、复制后返回原应用。
 - **系统级启动（可选）**：默认不在登录时启动；开启后使用 macOS 原生登录项，不依赖常驻 LaunchAgent。
@@ -174,6 +174,22 @@ swift test -Xswiftc -warnings-as-errors
 ```
 
 Debug 脚本会停止已运行的 ClipDeck、构建并验证临时 `.app`，再使用普通 LaunchServices 打开它。项目明确禁止多实例；请勿使用 `open -n` 启动，否则多个应用进程的窗口可能重叠。
+
+### Mac App Store 构建
+
+在本地检查沙盒版（会先退出正在运行的 ClipDeck，再打开沙盒版）：
+
+```bash
+./script/test_sandbox.sh
+```
+
+提交 App Store 需要 Apple Developer Program 会员资格，并在钥匙串中装好 Apple Distribution 和 Mac Installer Distribution 证书。先在开发者网站为 `com.qiaoni.clipdeck` 创建 Mac App Store Connect 描述文件，然后运行：
+
+```bash
+./script/package_app_store.sh ~/Downloads/ClipDeck.provisionprofile
+```
+
+脚本会构建 Apple 芯片和 Intel 通用版，嵌入描述文件，用分发证书签名，并检查沙盒权限和隐私清单，最后在 `dist/app-store/` 生成签名的 `.pkg`，用 Transporter 上传即可。每次上传前都要调高 `script/ClipDeck-Info.plist` 里的 `CFBundleVersion`。
 
 ## 项目结构
 

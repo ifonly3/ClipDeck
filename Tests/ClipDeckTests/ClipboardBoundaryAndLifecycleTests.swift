@@ -326,8 +326,16 @@ private struct BoundaryFixture {
         defaults = try #require(UserDefaults(suiteName: suite))
         defaults.set(true, forKey: "monitoring")
         pasteboard = NSPasteboard(name: .init(suite))
-        store = ClipboardStore(pasteboard: pasteboard, startsMonitoring: false, performsLegacyCleanup: false,
-            userDefaults: defaults, monitoringDefaultsKey: "monitoring", imageProcessor: imageProcessor, configuration: configuration)
+        store = ClipboardStore(
+            pasteboard: pasteboard,
+            startsMonitoring: false,
+            performsLegacyCleanup: false,
+            userDefaults: defaults,
+            monitoringDefaultsKey: "monitoring",
+            imageProcessor: imageProcessor,
+            configuration: configuration,
+            frontmostApplicationIdentifier: { nil }
+        )
     }
     func write(_ objects: [NSPasteboardWriting]) {
         pasteboard.clearContents()
@@ -372,14 +380,25 @@ private final class SlowBoundaryProvider: NSObject, NSPasteboardItemDataProvider
 
 private actor BoundaryGatedImageProcessor: ImageProcessing {
     private var continuation: CheckedContinuation<Void, Never>?
+    private var isReleased = false
     func process(_ candidate: ImageProcessingCandidate) async -> ImageProcessingOutcome {
-        await withCheckedContinuation { continuation = $0 }
+        if !isReleased {
+            await withCheckedContinuation { continuation = $0 }
+        }
         return await ImageProcessor().process(candidate)
     }
     func waitUntilStarted() async {
-        while continuation == nil { await Task.yield() }
+        let deadline: ContinuousClock.Instant = .now + .seconds(5)
+        while continuation == nil {
+            if ContinuousClock.Instant.now >= deadline {
+                #expect(Bool(false), "Timed out waiting for image processor")
+                break
+            }
+            await Task.yield()
+        }
     }
     func release() {
+        isReleased = true
         continuation?.resume()
         continuation = nil
     }

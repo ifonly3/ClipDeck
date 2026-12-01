@@ -201,6 +201,46 @@ struct PrivacyAndRestoreFidelityTests {
         #expect(restored.types.filter { $0 != restoreTokenPasteboardType } == [.html, .string])
         #expect(restored.string(forType: .string) == "Only HTML\n")
     }
+
+    @Test func recoverySnapshotDoesNotReadConcealedSecretDuringHistoryCopy() throws {
+        let fixture = try PrivacyFixture()
+        defer { fixture.close() }
+        let saved = ClipboardItem(text: "safe history item")
+        fixture.store.restore(saved)
+
+        let provider = CountingStringProvider(value: "super-secret-password")
+        let secret = NSPasteboardItem()
+        secret.setDataProvider(provider, forTypes: [.string])
+        secret.setData(Data(), forType: .init("org.nspasteboard.ConcealedType"))
+        fixture.write([secret])
+
+        #expect(fixture.store.copy(saved))
+        #expect(provider.readCount == 0)
+        #expect(fixture.pasteboard.string(forType: .string) == "safe history item")
+        withExtendedLifetime(provider) {}
+    }
+
+    @Test func helperSubBundlesAndCaseVariantsAreSkippedByPrivacyRules() {
+        var rules = CapturePrivacyRules(ignoredBundleIdentifiers: Set(CapturePrivacySettings.defaultIgnoredBundleIdentifiers))
+        rules.frontmostBundleIdentifier = "com.apple.Passwords.MenuBarExtra"
+        #expect(rules.skipReason(types: ["public.utf8-plain-text"], declaredSource: nil)
+            == .ignoredApplication("com.apple.Passwords.MenuBarExtra"))
+        #expect(rules.skipReason(types: ["ORG.NSPASTEBOARD.CONCEALEDTYPE"], declaredSource: nil) != nil)
+    }
+
+    @Test func webImageWithEmptyHTMLWrapperDoesNotAdvertiseRichText() async throws {
+        let fixture = try PrivacyFixture()
+        defer { fixture.close() }
+        let source = NSPasteboardItem()
+        source.setData(try privacyPNG(), forType: .png)
+        source.setString(#"<meta charset='utf-8'><img src="https://example.com/a.png"/>"#, forType: .html)
+        fixture.write([source])
+        fixture.store.pollPasteboard()
+        await fixture.store.waitForPendingImageCapture()
+
+        let item = try #require(fixture.store.items.first)
+        #expect(!item.hasRichText)
+    }
 }
 
 @MainActor

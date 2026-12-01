@@ -11,6 +11,7 @@ struct EmptyStateView: View {
             Image(systemName: isSearching ? "magnifyingglass" : "doc.on.clipboard")
                 .font(.system(size: 34))
                 .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
 
             Text(title)
                 .font(.headline)

@@ -66,8 +66,9 @@ private struct ModernAppSettingsButton: View {
     }
 }
 
+/// AppKit routes to the Settings window, for surfaces without SwiftUI's `openSettings`.
 @MainActor
-private enum SettingsWindowPresenter {
+enum SettingsWindowPresenter {
     static func openLegacySettings() {
         NSApp.activate(ignoringOtherApps: true)
 
@@ -75,8 +76,6 @@ private enum SettingsWindowPresenter {
             $0.keyEquivalent == "," && $0.keyEquivalentModifierMask.contains(.command)
         }), let action = settingsItem.action {
             NSApp.sendAction(action, to: settingsItem.target, from: settingsItem)
-        } else {
-            NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
         }
 
         bringSettingsForward()
@@ -94,5 +93,23 @@ private enum SettingsWindowPresenter {
             }
             settingsWindow.makeKeyAndOrderFront(nil)
         }
+    }
+}
+
+/// Hands this window's `openSettings` action to the coordinator, so the AppKit
+/// menu-bar menu can open Settings on macOS 14 and later.
+@available(macOS 14.0, *)
+struct SettingsOpenerRegistration: View {
+    @Environment(\.openSettings) private var openSettings
+    @EnvironmentObject private var windowCoordinator: WindowCoordinator
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .accessibilityHidden(true)
+            .onAppear {
+                let openSettings = openSettings
+                windowCoordinator.registerSettingsOpener { openSettings() }
+            }
     }
 }

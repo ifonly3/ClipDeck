@@ -126,19 +126,20 @@ actor ImageProcessor: ImageProcessing {
         let detectedTypeIdentifier = CGImageSourceGetType(source) as String?,
         let detectedType = UTType(detectedTypeIdentifier),
         detectedType.conforms(to: .image),
-        let dimensions = pixelDimensions(from: source) else {
+        let metadata = sourceMetadata(from: source) else {
             return .failure(.invalidFormat)
         }
 
         let isTIFF = detectedType.conforms(to: .tiff)
-        guard isTIFF || candidate.data.count <= configuration.maximumFinalBytes else {
+        let isSingleImageTIFF = isTIFF && metadata.imageCount == 1
+        guard isSingleImageTIFF || candidate.data.count <= configuration.maximumFinalBytes else {
             return .failure(.finalDataTooLarge)
         }
 
-        guard dimensions.width <= configuration.maximumDimension,
-              dimensions.height <= configuration.maximumDimension,
-              dimensions.height <= Int64.max / Int64(dimensions.width),
-              Int64(dimensions.width) * Int64(dimensions.height)
+        guard metadata.width <= configuration.maximumDimension,
+              metadata.height <= configuration.maximumDimension,
+              metadata.height <= Int64.max / Int64(metadata.width),
+              Int64(metadata.width) * Int64(metadata.height)
                 <= configuration.maximumPixelCount else {
             return .failure(.dimensionsTooLarge)
         }
@@ -147,64 +148,117 @@ actor ImageProcessor: ImageProcessing {
             return .failure(.cancelled)
         }
 
-        guard let thumbnailData = makeThumbnailData(
-            from: source,
-            maximumDimension: configuration.thumbnailMaximumDimension
-        ) else {
-            return .failure(.thumbnailCreationFailed)
-        }
-        let previewData = makePreviewData(from: source, configuration: configuration)
-
-        guard !Task.isCancelled else {
-            return .failure(.cancelled)
-        }
-
-        let normalized = normalizeIfUseful(
-            candidate: candidate,
-            source: source,
-            detectedTypeIdentifier: detectedTypeIdentifier,
-            isTIFF: isTIFF,
-            maximumFinalBytes: configuration.maximumFinalBytes,
-            tiffNormalizationThresholdBytes: configuration.tiffNormalizationThresholdBytes
+        let decodedByteEstimate = estimatedDecodedBytes(
+            width: metadata.width,
+            height: metadata.height,
+            depth: metadata.depth
         )
-        guard let normalized else {
-            return .failure(.finalDataTooLarge)
+        let needsSourceCompatibilityRasters = !(detectedType.conforms(to: .png)
+            || detectedType.conforms(to: .tiff))
+        if needsSourceCompatibilityRasters,
+           decodedByteEstimate > Int64(configuration.maximumCompatibilityDecodedBytes) {
+            return .failure(.compatibilityEncodingFailed)
         }
 
-        guard !Task.isCancelled else {
-            return .failure(.cancelled)
-        }
+        let shouldNormalizeTIFF = isSingleImageTIFF
+            && candidate.data.count > min(
+                configuration.maximumFinalBytes,
+                max(0, configuration.tiffNormalizationThresholdBytes)
+            )
+            && decodedByteEstimate <= Int64(configuration.maximumCompatibilityDecodedBytes)
 
+        let thumbnailData: Data
+        let previewData: Data?
+        let normalized: (data: Data, typeIdentifier: String)
         var additionalRepresentations: [String: Data] = [:]
-        let decodedByteEstimate = Int64(dimensions.width)
-            * Int64(dimensions.height)
-            * 4
-        let normalizedType = UTType(normalized.typeIdentifier)
-        let alreadyHasCompatibleRepresentation = normalizedType?.conforms(to: .png) == true
-            || normalizedType?.conforms(to: .tiff) == true
-        if !alreadyHasCompatibleRepresentation {
-            guard decodedByteEstimate
-                    <= Int64(configuration.maximumCompatibilityDecodedBytes),
-                  let compatibilityImage = makeOrientedImage(from: source),
-                  let tiffData = makeEncodedData(
-                      from: compatibilityImage,
-                      typeIdentifier: UTType.tiff.identifier
-                  ),
-                  tiffData.count <= configuration.maximumCompatibilityBytes else {
-                return .failure(.compatibilityEncodingFailed)
-            }
-            additionalRepresentations[UTType.tiff.identifier] = tiffData
 
-            if normalized.typeIdentifier != UTType.png.identifier,
-               decodedByteEstimate
-                    <= Int64(configuration.maximumOptionalPNGDecodedBytes),
-               let pngData = makeEncodedData(
-                   from: compatibilityImage,
-                   typeIdentifier: UTType.png.identifier
-               ),
-               pngData.count <= configuration.maximumOptionalPNGBytes {
-                additionalRepresentations[UTType.png.identifier] = pngData
+        if shouldNormalizeTIFF || needsSourceCompatibilityRasters {
+            let orientedImage = makeOrientedImage(from: source, metadata: metadata)
+            guard !Task.isCancelled else {
+                return .failure(.cancelled)
             }
+
+            if let resolvedNormalized = normalizeIfUseful(
+                candidate: candidate,
+                source: source,
+                metadata: metadata,
+                orientedImage: orientedImage,
+                detectedTypeIdentifier: detectedTypeIdentifier,
+                isTIFF: isTIFF,
+                shouldNormalizeTIFF: shouldNormalizeTIFF,
+                maximumFinalBytes: configuration.maximumFinalBytes
+            ) {
+                normalized = resolvedNormalized
+            } else {
+                return .failure(.finalDataTooLarge)
+            }
+
+            guard !Task.isCancelled else {
+                return .failure(.cancelled)
+            }
+
+            let renderedPreviews: (thumbnailData: Data, previewData: Data?)?
+            if let orientedImage {
+                renderedPreviews = makePreviewAndThumbnail(
+                    from: orientedImage,
+                    configuration: configuration
+                )
+            } else {
+                renderedPreviews = makePreviewAndThumbnail(
+                    from: source,
+                    metadata: metadata,
+                    configuration: configuration
+                )
+            }
+            guard let renderedPreviews else {
+                return .failure(.thumbnailCreationFailed)
+            }
+            thumbnailData = renderedPreviews.thumbnailData
+            previewData = renderedPreviews.previewData
+
+            let normalizedType = UTType(normalized.typeIdentifier)
+            let alreadyHasCompatibleRepresentation = normalizedType?.conforms(to: .png) == true
+                || normalizedType?.conforms(to: .tiff) == true
+            if !alreadyHasCompatibleRepresentation {
+                guard let compatibilityImage = orientedImage,
+                      let tiffData = makeEncodedData(
+                          from: compatibilityImage,
+                          typeIdentifier: UTType.tiff.identifier,
+                          dpiWidth: metadata.dpiWidth,
+                          dpiHeight: metadata.dpiHeight
+                      ),
+                      tiffData.count <= configuration.maximumCompatibilityBytes else {
+                    return .failure(.compatibilityEncodingFailed)
+                }
+                additionalRepresentations[UTType.tiff.identifier] = tiffData
+
+                if normalized.typeIdentifier != UTType.png.identifier,
+                   decodedByteEstimate
+                        <= Int64(configuration.maximumOptionalPNGDecodedBytes),
+                   let pngData = makeEncodedData(
+                       from: compatibilityImage,
+                       typeIdentifier: UTType.png.identifier,
+                       dpiWidth: metadata.dpiWidth,
+                       dpiHeight: metadata.dpiHeight
+                   ),
+                   pngData.count <= configuration.maximumOptionalPNGBytes {
+                    additionalRepresentations[UTType.png.identifier] = pngData
+                }
+            }
+        } else {
+            guard candidate.data.count <= configuration.maximumFinalBytes else {
+                return .failure(.finalDataTooLarge)
+            }
+            normalized = (candidate.data, detectedTypeIdentifier)
+            guard let renderedPreviews = makePreviewAndThumbnail(
+                from: source,
+                metadata: metadata,
+                configuration: configuration
+            ) else {
+                return .failure(.thumbnailCreationFailed)
+            }
+            thumbnailData = renderedPreviews.thumbnailData
+            previewData = renderedPreviews.previewData
         }
 
         guard !Task.isCancelled else { return .failure(.cancelled) }
@@ -213,8 +267,8 @@ actor ImageProcessor: ImageProcessing {
             ProcessedClipboardImage(
                 data: normalized.data,
                 typeIdentifier: normalized.typeIdentifier,
-                pixelWidth: dimensions.width,
-                pixelHeight: dimensions.height,
+                pixelWidth: metadata.width,
+                pixelHeight: metadata.height,
                 fingerprint: digest,
                 thumbnailData: thumbnailData,
                 previewData: previewData,
@@ -223,20 +277,60 @@ actor ImageProcessor: ImageProcessing {
         )
     }
 
-    private nonisolated static func pixelDimensions(
+    private struct SourceImageMetadata {
+        let width: Int
+        let height: Int
+        let depth: Int
+        let dpiWidth: Double?
+        let dpiHeight: Double?
+        let imageCount: Int
+    }
+
+    private nonisolated static func sourceMetadata(
         from source: CGImageSource
-    ) -> (width: Int, height: Int)? {
+    ) -> SourceImageMetadata? {
         guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
                 as? [CFString: Any],
-              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
-              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
-              width > 0,
-              height > 0 else {
+              let rawWidth = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let rawHeight = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              rawWidth > 0,
+              rawHeight > 0 else {
             return nil
         }
 
         let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
-        return (5...8).contains(orientation) ? (height, width) : (width, height)
+        let swapsAxes = (5...8).contains(orientation)
+        let width = swapsAxes ? rawHeight : rawWidth
+        let height = swapsAxes ? rawWidth : rawHeight
+        let depth = max(8, (properties[kCGImagePropertyDepth] as? NSNumber)?.intValue ?? 8)
+        let rawDPIWidth = (properties[kCGImagePropertyDPIWidth] as? NSNumber)?.doubleValue
+        let rawDPIHeight = (properties[kCGImagePropertyDPIHeight] as? NSNumber)?.doubleValue
+        let dpiWidth = swapsAxes ? rawDPIHeight : rawDPIWidth
+        let dpiHeight = swapsAxes ? rawDPIWidth : rawDPIHeight
+        let imageCount = CGImageSourceGetCount(source)
+
+        return SourceImageMetadata(
+            width: width,
+            height: height,
+            depth: depth,
+            dpiWidth: dpiWidth,
+            dpiHeight: dpiHeight,
+            imageCount: imageCount
+        )
+    }
+
+    private nonisolated static func estimatedDecodedBytes(
+        width: Int,
+        height: Int,
+        depth: Int
+    ) -> Int64 {
+        let effectiveDepth = max(8, depth)
+        let (bytesTimesFour, bppOverflow) = ((effectiveDepth + 7) / 8).multipliedReportingOverflow(by: 4)
+        guard !bppOverflow else { return Int64.max }
+        let bytesPerPixel = Int64(max(4, bytesTimesFour))
+        let pixelCount = Int64(width) * Int64(height)
+        let (totalBytes, totalOverflow) = pixelCount.multipliedReportingOverflow(by: bytesPerPixel)
+        return totalOverflow ? Int64.max : totalBytes
     }
 
     private nonisolated static func makeThumbnailData(
@@ -260,43 +354,179 @@ actor ImageProcessor: ImageProcessing {
         return makeEncodedData(from: thumbnail, typeIdentifier: UTType.png.identifier)
     }
 
+    /// Downsamples the larger preview once from `source`, then derives the 320px
+    /// list thumbnail from that preview instead of decoding a 16 MP source twice.
+    private nonisolated static func makePreviewAndThumbnail(
+        from source: CGImageSource,
+        metadata: SourceImageMetadata,
+        configuration: Configuration
+    ) -> (thumbnailData: Data, previewData: Data?)? {
+        let thumbMax = configuration.thumbnailMaximumDimension
+        let previewMax = configuration.previewMaximumDimension
+        guard thumbMax > 0 else { return nil }
+
+        if previewMax >= thumbMax {
+            guard let previewCandidateData = makeThumbnailData(
+                from: source,
+                maximumDimension: previewMax
+            ) else {
+                return nil
+            }
+            let previewData = previewCandidateData.count <= configuration.maximumPreviewBytes
+                ? previewCandidateData
+                : nil
+            if max(metadata.width, metadata.height) <= thumbMax || previewMax == thumbMax {
+                return (thumbnailData: previewCandidateData, previewData: previewData)
+            }
+            guard !Task.isCancelled else { return nil }
+            let previewSourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+            guard let previewSource = CGImageSourceCreateWithData(
+                previewCandidateData as CFData,
+                previewSourceOptions
+            ),
+            let thumbnailData = makeThumbnailData(
+                from: previewSource,
+                maximumDimension: thumbMax
+            ) else {
+                return nil
+            }
+            return (thumbnailData: thumbnailData, previewData: previewData)
+        }
+
+        guard let thumbnailData = makeThumbnailData(
+            from: source,
+            maximumDimension: thumbMax
+        ) else {
+            return nil
+        }
+        guard previewMax > 0, !Task.isCancelled else {
+            return (thumbnailData: thumbnailData, previewData: nil)
+        }
+        let thumbSourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let thumbSource = CGImageSourceCreateWithData(
+            thumbnailData as CFData,
+            thumbSourceOptions
+        ),
+        let previewCandidateData = makeThumbnailData(
+            from: thumbSource,
+            maximumDimension: previewMax
+        ),
+        previewCandidateData.count <= configuration.maximumPreviewBytes else {
+            return (thumbnailData: thumbnailData, previewData: nil)
+        }
+        return (thumbnailData: thumbnailData, previewData: previewCandidateData)
+    }
+
+    private nonisolated static func makePreviewAndThumbnail(
+        from orientedImage: CGImage,
+        configuration: Configuration
+    ) -> (thumbnailData: Data, previewData: Data?)? {
+        let thumbMax = configuration.thumbnailMaximumDimension
+        let previewMax = configuration.previewMaximumDimension
+        guard thumbMax > 0 else { return nil }
+
+        if previewMax >= thumbMax {
+            guard let previewImage = downsampleCGImage(
+                orientedImage,
+                maximumDimension: previewMax
+            ),
+            let previewCandidateData = makeEncodedData(
+                from: previewImage,
+                typeIdentifier: UTType.png.identifier
+            ) else {
+                return nil
+            }
+            let previewData = previewCandidateData.count <= configuration.maximumPreviewBytes
+                ? previewCandidateData
+                : nil
+            if max(previewImage.width, previewImage.height) <= thumbMax || previewMax == thumbMax {
+                return (thumbnailData: previewCandidateData, previewData: previewData)
+            }
+            guard !Task.isCancelled,
+                  let thumbImage = downsampleCGImage(previewImage, maximumDimension: thumbMax),
+                  let thumbnailData = makeEncodedData(
+                      from: thumbImage,
+                      typeIdentifier: UTType.png.identifier
+                  ) else {
+                return nil
+            }
+            return (thumbnailData: thumbnailData, previewData: previewData)
+        }
+
+        guard let thumbImage = downsampleCGImage(orientedImage, maximumDimension: thumbMax),
+              let thumbnailData = makeEncodedData(
+                  from: thumbImage,
+                  typeIdentifier: UTType.png.identifier
+              ) else {
+            return nil
+        }
+        guard previewMax > 0, !Task.isCancelled,
+              let previewImage = downsampleCGImage(thumbImage, maximumDimension: previewMax),
+              let previewCandidateData = makeEncodedData(
+                  from: previewImage,
+                  typeIdentifier: UTType.png.identifier
+              ),
+              previewCandidateData.count <= configuration.maximumPreviewBytes else {
+            return (thumbnailData: thumbnailData, previewData: nil)
+        }
+        return (thumbnailData: thumbnailData, previewData: previewCandidateData)
+    }
+
+    private nonisolated static func downsampleCGImage(
+        _ image: CGImage,
+        maximumDimension: Int
+    ) -> CGImage? {
+        guard maximumDimension > 0 else { return nil }
+        let longestSide = max(image.width, image.height)
+        if longestSide <= maximumDimension {
+            return image
+        }
+        let scale = Double(maximumDimension) / Double(longestSide)
+        let targetWidth = max(1, Int((Double(image.width) * scale).rounded()))
+        let targetHeight = max(1, Int((Double(image.height) * scale).rounded()))
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                  data: nil,
+                  width: targetWidth,
+                  height: targetHeight,
+                  bitsPerComponent: 8,
+                  bytesPerRow: targetWidth * 4,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return nil
+        }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+        return context.makeImage()
+    }
+
     /// ImageIO's transform also handles mirrored EXIF orientations, and using
     /// the original longest side preserves every source pixel at full size.
-    private nonisolated static func makeOrientedImage(from source: CGImageSource) -> CGImage? {
-        guard let dimensions = pixelDimensions(from: source), !Task.isCancelled else {
+    private nonisolated static func makeOrientedImage(
+        from source: CGImageSource,
+        metadata: SourceImageMetadata
+    ) -> CGImage? {
+        guard !Task.isCancelled else {
             return nil
         }
         return CGImageSourceCreateThumbnailAtIndex(source, 0, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: max(dimensions.width, dimensions.height),
+            kCGImageSourceThumbnailMaxPixelSize: max(metadata.width, metadata.height),
             kCGImageSourceShouldCacheImmediately: true
         ] as CFDictionary)
-    }
-
-    private nonisolated static func makePreviewData(
-        from source: CGImageSource,
-        configuration: Configuration
-    ) -> Data? {
-        guard !Task.isCancelled else { return nil }
-        // This preview is independent of the tiny list thumbnail. Its compressed
-        // bytes are budgeted by the history store alongside the original image.
-        guard let data = makeThumbnailData(
-            from: source,
-            maximumDimension: configuration.previewMaximumDimension
-        ), data.count <= configuration.maximumPreviewBytes else {
-            return nil
-        }
-        return data
     }
 
     private nonisolated static func normalizeIfUseful(
         candidate: ImageProcessingCandidate,
         source: CGImageSource,
+        metadata: SourceImageMetadata,
+        orientedImage: CGImage?,
         detectedTypeIdentifier: String,
         isTIFF: Bool,
-        maximumFinalBytes: Int,
-        tiffNormalizationThresholdBytes: Int
+        shouldNormalizeTIFF: Bool,
+        maximumFinalBytes: Int
     ) -> (data: Data, typeIdentifier: String)? {
         guard isTIFF else {
             guard candidate.data.count <= maximumFinalBytes else {
@@ -305,14 +535,21 @@ actor ImageProcessor: ImageProcessing {
             return (candidate.data, detectedTypeIdentifier)
         }
 
-        if candidate.data.count <= min(
-            maximumFinalBytes,
-            max(0, tiffNormalizationThresholdBytes)
-        ) {
+        // Preserve multi-page/multi-image TIFFs intact so pages 2..N are not lost.
+        guard shouldNormalizeTIFF, CGImageSourceGetCount(source) == 1 else {
+            guard candidate.data.count <= maximumFinalBytes else {
+                return nil
+            }
             return (candidate.data, detectedTypeIdentifier)
         }
 
-        if let pngData = makePNGData(from: source),
+        if let image = orientedImage,
+           let pngData = makeEncodedData(
+               from: image,
+               typeIdentifier: UTType.png.identifier,
+               dpiWidth: metadata.dpiWidth,
+               dpiHeight: metadata.dpiHeight
+           ),
            pngData.count <= maximumFinalBytes,
            pngData.count < candidate.data.count {
             return (pngData, UTType.png.identifier)
@@ -324,20 +561,11 @@ actor ImageProcessor: ImageProcessing {
         return (candidate.data, detectedTypeIdentifier)
     }
 
-    private nonisolated static func makePNGData(from source: CGImageSource) -> Data? {
-        guard let image = makeOrientedImage(from: source) else {
-            return nil
-        }
-
-        return makeEncodedData(
-            from: image,
-            typeIdentifier: UTType.png.identifier
-        )
-    }
-
     private nonisolated static func makeEncodedData(
         from image: CGImage,
-        typeIdentifier: String
+        typeIdentifier: String,
+        dpiWidth: Double? = nil,
+        dpiHeight: Double? = nil
     ) -> Data? {
         let output = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(
@@ -349,9 +577,16 @@ actor ImageProcessor: ImageProcessing {
             return nil
         }
 
-        CGImageDestinationAddImage(destination, image, [
+        var properties: [CFString: Any] = [
             kCGImagePropertyOrientation: 1
-        ] as CFDictionary)
+        ]
+        if let dpiWidth, dpiWidth.isFinite, dpiWidth > 72.0 {
+            properties[kCGImagePropertyDPIWidth] = dpiWidth
+        }
+        if let dpiHeight, dpiHeight.isFinite, dpiHeight > 72.0 {
+            properties[kCGImagePropertyDPIHeight] = dpiHeight
+        }
+        CGImageDestinationAddImage(destination, image, properties as CFDictionary)
         guard CGImageDestinationFinalize(destination) else {
             return nil
         }
@@ -367,23 +602,28 @@ actor ImageProcessor: ImageProcessing {
             return .failure(.finalDataTooLarge)
         }
         let renderedImage: CGImage
+        let renderScale: CGFloat
         switch renderFirstPDFPage(candidate.data, configuration: configuration) {
-        case .success(let image): renderedImage = image
-        case .failure(let failure): return .failure(failure)
+        case .success(let rendered):
+            renderedImage = rendered.image
+            renderScale = rendered.scale
+        case .failure(let failure):
+            return .failure(failure)
         }
+        let pdfDPI = Double(72.0 * renderScale)
         guard let pngData = makeEncodedData(
                   from: renderedImage,
-                  typeIdentifier: UTType.png.identifier
+                  typeIdentifier: UTType.png.identifier,
+                  dpiWidth: pdfDPI,
+                  dpiHeight: pdfDPI
               ),
               pngData.count <= configuration.maximumCompatibilityBytes,
-              let source = CGImageSourceCreateWithData(pngData as CFData, nil),
-              let thumbnailData = makeThumbnailData(
-                  from: source,
-                  maximumDimension: configuration.thumbnailMaximumDimension
+              let previews = makePreviewAndThumbnail(
+                  from: renderedImage,
+                  configuration: configuration
               ) else {
             return .failure(.compatibilityEncodingFailed)
         }
-        let previewData = makePreviewData(from: source, configuration: configuration)
         guard !Task.isCancelled else { return .failure(.cancelled) }
         return .success(ProcessedClipboardImage(
             data: candidate.data,
@@ -391,8 +631,8 @@ actor ImageProcessor: ImageProcessing {
             pixelWidth: renderedImage.width,
             pixelHeight: renderedImage.height,
             fingerprint: Data(SHA256.hash(data: candidate.data)),
-            thumbnailData: thumbnailData,
-            previewData: previewData,
+            thumbnailData: previews.thumbnailData,
+            previewData: previews.previewData,
             additionalRepresentations: [UTType.png.identifier: pngData]
         ))
     }
@@ -402,7 +642,7 @@ actor ImageProcessor: ImageProcessing {
     private nonisolated static func renderFirstPDFPage(
         _ data: Data,
         configuration: Configuration
-    ) -> Result<CGImage, ImageProcessingFailure> {
+    ) -> Result<(image: CGImage, scale: CGFloat), ImageProcessingFailure> {
         guard let provider = CGDataProvider(data: data as CFData),
               let document = CGPDFDocument(provider),
               !document.isEncrypted || document.isUnlocked,
@@ -465,7 +705,7 @@ actor ImageProcessor: ImageProcessing {
         context.restoreGState()
         guard !Task.isCancelled else { return .failure(.cancelled) }
         guard let image = context.makeImage() else { return .failure(.compatibilityEncodingFailed) }
-        return .success(image)
+        return .success((image: image, scale: scale))
     }
 
     /// Rebuilds compatibility rasters that history dropped to stay within its
@@ -480,20 +720,36 @@ actor ImageProcessor: ImageProcessing {
         let wanted = types.filter { $0 == UTType.png.identifier || $0 == UTType.tiff.identifier }
         guard !wanted.isEmpty else { return [:] }
         let image: CGImage?
+        var dpiWidth: Double?
+        var dpiHeight: Double?
         if UTType(typeIdentifier)?.conforms(to: .pdf) == true {
-            image = try? renderFirstPDFPage(data, configuration: configuration).get()
+            if let rendered = try? renderFirstPDFPage(data, configuration: configuration).get() {
+                image = rendered.image
+                let pdfDPI = Double(72.0 * rendered.scale)
+                dpiWidth = pdfDPI
+                dpiHeight = pdfDPI
+            } else {
+                image = nil
+            }
         } else if let source = CGImageSourceCreateWithData(
             data as CFData,
             [kCGImageSourceShouldCache: false] as CFDictionary
-        ) {
-            image = makeOrientedImage(from: source)
+        ), let metadata = sourceMetadata(from: source) {
+            image = makeOrientedImage(from: source, metadata: metadata)
+            dpiWidth = metadata.dpiWidth
+            dpiHeight = metadata.dpiHeight
         } else {
             image = nil
         }
         guard let image else { return [:] }
         var rebuilt: [String: Data] = [:]
         for type in wanted {
-            rebuilt[type] = makeEncodedData(from: image, typeIdentifier: type)
+            rebuilt[type] = makeEncodedData(
+                from: image,
+                typeIdentifier: type,
+                dpiWidth: dpiWidth,
+                dpiHeight: dpiHeight
+            )
         }
         return rebuilt
     }

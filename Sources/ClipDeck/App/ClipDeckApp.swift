@@ -12,6 +12,7 @@ final class AppEnvironment {
     let hotKeyManager: GlobalHotKeyManager
     let loginItemManager: LoginItemManager
     let windowCoordinator: WindowCoordinator
+    let menuBarController: MenuBarMenuController
 
     private init() {
         privacySettings = CapturePrivacySettings()
@@ -19,6 +20,11 @@ final class AppEnvironment {
         hotKeyManager = GlobalHotKeyManager()
         loginItemManager = LoginItemManager()
         windowCoordinator = WindowCoordinator()
+        menuBarController = MenuBarMenuController(
+            store: clipboardStore,
+            hotKeyManager: hotKeyManager,
+            windowCoordinator: windowCoordinator
+        )
     }
 
     func applicationDidFinishLaunching() {
@@ -26,6 +32,7 @@ final class AppEnvironment {
         hotKeyManager.register {
             windowCoordinator.handleGlobalShortcut()
         }
+        menuBarController.install()
     }
 }
 
@@ -39,6 +46,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
     }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !flag else {
+            return true
+        }
+        AppEnvironment.shared.windowCoordinator.presentMainWindow {
+            guard !NSApp.windows.contains(where: { WindowCoordinator.isMainWindow($0) }) else {
+                return
+            }
+            let menuItems = NSApp.mainMenu?.items.flatMap { $0.submenu?.items ?? [] } ?? []
+            if let item = menuItems.first(where: {
+                $0.title == "ClipDeck" && $0.submenu == nil && $0.action != nil
+            }), let action = item.action {
+                NSApp.sendAction(action, to: item.target, from: item)
+            }
+        }
+        return false
+    }
 }
 
 @main
@@ -47,9 +72,9 @@ struct ClipDeckApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var clipboardStore = AppEnvironment.shared.clipboardStore
     @StateObject private var hotKeyManager = AppEnvironment.shared.hotKeyManager
-    @StateObject private var loginItemManager = AppEnvironment.shared.loginItemManager
-    @StateObject private var windowCoordinator = AppEnvironment.shared.windowCoordinator
-    @StateObject private var privacySettings = AppEnvironment.shared.privacySettings
+    private let loginItemManager = AppEnvironment.shared.loginItemManager
+    private let windowCoordinator = AppEnvironment.shared.windowCoordinator
+    private let privacySettings = AppEnvironment.shared.privacySettings
 
     var body: some Scene {
         Window("ClipDeck", id: "main") {
@@ -58,7 +83,8 @@ struct ClipDeckApp: App {
                 .environmentObject(loginItemManager)
                 .environmentObject(windowCoordinator)
         }
-        .defaultSize(width: 760, height: 600)
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 780, height: 600)
         .windowResizability(.contentMinSize)
         .commands {
             CommandMenu(L10n.string("剪贴板")) {
@@ -73,16 +99,6 @@ struct ClipDeckApp: App {
             }
         }
 
-        MenuBarExtra {
-            MenuBarContentView(hotKeyManager: hotKeyManager)
-                .environmentObject(clipboardStore)
-                .environmentObject(loginItemManager)
-                .environmentObject(windowCoordinator)
-        } label: {
-            Label("ClipDeck", systemImage: menuBarSystemImage)
-        }
-        .menuBarExtraStyle(.window)
-
         Settings {
             SettingsView(hotKeyManager: hotKeyManager)
                 .environmentObject(clipboardStore)
@@ -90,12 +106,5 @@ struct ClipDeckApp: App {
                 .environmentObject(windowCoordinator)
                 .environmentObject(privacySettings)
         }
-    }
-
-    private var menuBarSystemImage: String {
-        if hotKeyManager.errorMessage != nil {
-            return "exclamationmark.triangle"
-        }
-        return clipboardStore.isMonitoring ? "doc.on.clipboard" : "pause.circle"
     }
 }

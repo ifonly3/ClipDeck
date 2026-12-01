@@ -76,9 +76,14 @@ import Testing
         let present = directory.appendingPathComponent("present.txt")
         try Data("x".utf8).write(to: present)
         let missing = directory.appendingPathComponent("missing.txt")
+        let brokenSymlink = directory.appendingPathComponent("broken-link")
+        try FileManager.default.createSymbolicLink(
+            at: brokenSymlink,
+            withDestinationURL: directory.appendingPathComponent("nonexistent-target")
+        )
 
         #expect(FileAvailability.check([]) == .init(unavailableIndexes: [], timedOut: false))
-        #expect(FileAvailability.check([present, directory]).unavailableIndexes.isEmpty)
+        #expect(FileAvailability.check([present, directory, brokenSymlink]).unavailableIndexes.isEmpty)
         #expect(FileAvailability.check([present, missing]) == .init(unavailableIndexes: [1], timedOut: false))
     }
 }

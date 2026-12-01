@@ -82,11 +82,13 @@ enum ClipboardRestorePayload {
         }
         let primary = original.entries[primaryIndex]
         let missingTypes = original.droppedRebuildableTypes.filter { !original.contains(type: $0) }
-        let rebuilt = ImageProcessor.rebuildDerivedRepresentations(
-            missingTypes,
-            fromPrimary: primary.data,
-            typeIdentifier: primary.type
-        )
+        let rebuilt = autoreleasepool {
+            ImageProcessor.rebuildDerivedRepresentations(
+                missingTypes,
+                fromPrimary: primary.data,
+                typeIdentifier: primary.type
+            )
+        }
         let rebuiltEntries = ClipboardImage.orderedDerivedTypes(rebuilt.keys).compactMap { type in
             rebuilt[type].map { ClipboardRepresentationItem.Entry(type: type, data: $0, isRebuildable: true) }
         }
@@ -103,11 +105,13 @@ enum ClipboardRestorePayload {
         guard item.setData(image.data, forType: image.pasteboardType) else {
             return nil
         }
-        let rebuilt = ImageProcessor.rebuildDerivedRepresentations(
-            image.droppedDerivedTypes.map(\.rawValue),
-            fromPrimary: image.data,
-            typeIdentifier: image.pasteboardType.rawValue
-        )
+        let rebuilt = autoreleasepool {
+            ImageProcessor.rebuildDerivedRepresentations(
+                image.droppedDerivedTypes.map(\.rawValue),
+                fromPrimary: image.data,
+                typeIdentifier: image.pasteboardType.rawValue
+            )
+        }
         let derived = image.derivedRepresentations.map { ($0.type, $0.data) }
             + ClipboardImage.orderedDerivedTypes(rebuilt.keys).compactMap { type in
                 rebuilt[type].map { (NSPasteboard.PasteboardType(type), $0) }
@@ -137,25 +141,102 @@ struct PasteboardRecoverySnapshot {
     private static let legacyFilenamesType = NSPasteboard.PasteboardType(PasteboardSnapshotReader.legacyFiles)
 
     @MainActor
-    static func capture(from pasteboard: NSPasteboard, maximumBytes: Int) -> PasteboardRecoverySnapshot {
+    static func capture(
+        from pasteboard: NSPasteboard,
+        access: PasteboardAccess,
+        maximumBytes: Int,
+        privacy: CapturePrivacyRules = .disabled,
+        maximumItems: Int = 256,
+        maximumTextBytes: Int = 50_000
+    ) -> PasteboardRecoverySnapshot {
         let sourceChangeCount = pasteboard.changeCount
-        guard let currentItems = pasteboard.pasteboardItems else {
+        // The backup only matters if the write fails. When macOS would ask
+        // first, reading it would show a paste alert on every restore.
+        guard access == .allowed else {
             return PasteboardRecoverySnapshot(
                 items: [],
-                isComplete: pasteboard.types?.isEmpty ?? true,
+                isComplete: false,
                 sourceChangeCount: sourceChangeCount
             )
         }
 
-        var remainingBytes = maximumBytes
+        guard let globalTypes = pasteboard.types, !globalTypes.isEmpty else {
+            return PasteboardRecoverySnapshot(
+                items: [],
+                isComplete: pasteboard.pasteboardItems?.isEmpty ?? true,
+                sourceChangeCount: sourceChangeCount
+            )
+        }
+
+        let globalTypeNames = globalTypes.map(\.rawValue)
+        if privacy.matchedMarker(in: globalTypeNames) != nil {
+            return PasteboardRecoverySnapshot(
+                items: [],
+                isComplete: false,
+                sourceChangeCount: sourceChangeCount
+            )
+        }
+        let declaredSource = PasteboardSnapshotReader.readBoundedSourceIdentifier(
+            from: nil,
+            pasteboard: pasteboard,
+            typeNames: globalTypeNames,
+            privacy: privacy
+        )
+        if privacy.skipReason(types: globalTypeNames, declaredSource: declaredSource) != nil {
+            return PasteboardRecoverySnapshot(
+                items: [],
+                isComplete: false,
+                sourceChangeCount: sourceChangeCount
+            )
+        }
+
+        guard let currentItems = pasteboard.pasteboardItems else {
+            return PasteboardRecoverySnapshot(
+                items: [],
+                isComplete: false,
+                sourceChangeCount: sourceChangeCount
+            )
+        }
+        guard maximumItems >= 0, currentItems.count <= maximumItems else {
+            return PasteboardRecoverySnapshot(
+                items: [],
+                isComplete: false,
+                sourceChangeCount: sourceChangeCount
+            )
+        }
+
+        var remainingBytes = max(0, maximumBytes)
+        let boundedTextBytes = max(0, maximumTextBytes)
         var recoveryItems: [NSPasteboardItem] = []
         var isComplete = true
         recoveryItems.reserveCapacity(currentItems.count)
 
-        for currentItem in currentItems {
+        for (index, currentItem) in currentItems.enumerated() {
+            let itemTypeNames = currentItem.types.map(\.rawValue)
+            if privacy.matchedMarker(in: itemTypeNames) != nil {
+                isComplete = false
+                continue
+            }
+            let itemDeclaredSource = PasteboardSnapshotReader.readBoundedSourceIdentifier(
+                from: currentItem,
+                pasteboard: nil,
+                typeNames: itemTypeNames,
+                privacy: privacy
+            ) ?? declaredSource
+            if privacy.skipReason(types: itemTypeNames, declaredSource: itemDeclaredSource) != nil {
+                isComplete = false
+                continue
+            }
+
             let recoveryItem = NSPasteboardItem()
+            let markerTypes = currentItem.types.filter {
+                CapturePrivacyRules.isMarkerType($0.rawValue)
+            }
             let recoverableTypes = currentItem.types
                 .filter { type in
+                    if CapturePrivacyRules.isMarkerType(type.rawValue) {
+                        return false
+                    }
                     let isRecoverable = isRecoverable(type)
                     if !isRecoverable {
                         isComplete = false
@@ -165,20 +246,34 @@ struct PasteboardRecoverySnapshot {
                 .sorted { priority($0) < priority($1) }
 
             for type in recoverableTypes {
-                guard let data = currentItem.data(forType: type),
-                      data.count <= remainingBytes,
-                      recoveryItem.setData(data, forType: type) else {
+                let typeByteLimit = type == .string
+                    ? min(remainingBytes, boundedTextBytes)
+                    : remainingBytes
+                let storedBytes: Int? = autoreleasepool {
+                    guard let data = currentItem.data(forType: type),
+                          data.count <= typeByteLimit,
+                          recoveryItem.setData(data, forType: type) else {
+                        return nil
+                    }
+                    return data.count
+                }
+                guard let storedBytes else {
                     isComplete = false
                     continue
                 }
-                remainingBytes -= data.count
+                remainingBytes -= storedBytes
             }
 
             if recoveryItem.types.contains(where: isUserRecoverable) {
+                for markerType in markerTypes {
+                    if !recoveryItem.setData(Data(), forType: markerType) {
+                        isComplete = false
+                    }
+                }
                 recoveryItems.append(recoveryItem)
             }
             if remainingBytes == 0 {
-                if recoveryItems.count < currentItems.count {
+                if index + 1 < currentItems.count || recoveryItems.count < currentItems.count {
                     isComplete = false
                 }
                 break

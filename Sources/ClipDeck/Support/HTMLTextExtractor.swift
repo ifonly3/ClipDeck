@@ -33,10 +33,13 @@ enum HTMLTextExtractor {
         var missingTagEnd = false
         var missingCommentEnd = false
         var missingRawTextEnd: Set<String> = []
+        var lastDoubleQuoteIndex: Int?
+        var lastSingleQuoteIndex: Int?
+        var failedTagStates: [UInt8] = []
 
         init(input: UnsafeBufferPointer<UInt8>, maximumOutputBytes: Int?) {
             self.input = input
-            self.stopCount = maximumOutputBytes.map { $0 &+ 1 } ?? Int.max
+            self.stopCount = maximumOutputBytes.map { $0 >= Int.max ? Int.max : max(0, $0) + 1 } ?? Int.max
             output.reserveCapacity(min(input.count, stopCount))
         }
 
@@ -70,17 +73,37 @@ enum HTMLTextExtractor {
         /// Returns the index after a comment, element, or tag, or nil when `<`
         /// must stay literal (for example `a < b` without a closing `>`).
         private mutating func skipMarkup(at start: Int) -> Int? {
+            if hasPrefix("<!-->", at: start) {
+                return start + 5
+            }
+            if hasPrefix("<!--->", at: start) {
+                return start + 6
+            }
             if hasPrefix("<!--", at: start), let end = find("-->", from: start + 4, missing: &missingCommentEnd) {
                 return end + 3
             }
             let nameStart = start + 1
             guard nameStart < input.count, input[nameStart] != UInt8(ascii: ">") else { return nil }
-            guard let tagEnd = find(">", from: nameStart, missing: &missingTagEnd) else { return nil }
+            let tagEnd: Int?
+            if isTagStart(at: nameStart) {
+                tagEnd = findQuotedTagEnd(from: nameStart)
+            } else {
+                tagEnd = find(">", from: nameStart, missing: &missingTagEnd)
+            }
+            guard let tagEnd else { return nil }
 
             let isClosing = input[nameStart] == UInt8(ascii: "/")
             let name = tagName(from: isClosing ? nameStart + 1 : nameStart, limit: tagEnd)
             if isClosing {
-                if Self.lineBreakingClosingTags.contains(name) { output.append(UInt8(ascii: "\n")) }
+                if Self.lineBreakingClosingTags.contains(name) {
+                    if output.last == UInt8(ascii: "\t") {
+                        output.removeLast()
+                    }
+                    output.append(UInt8(ascii: "\n"))
+                } else if (name == "td" || name == "th"),
+                          let last = output.last, !isWhitespace(last) {
+                    output.append(UInt8(ascii: "\t"))
+                }
                 return tagEnd + 1
             }
             if name == "br" {
@@ -91,6 +114,98 @@ enum HTMLTextExtractor {
                 return elementEnd
             }
             return tagEnd + 1
+        }
+
+        private func isASCIILetter(_ byte: UInt8) -> Bool {
+            let lower = byte | 0x20
+            return lower >= UInt8(ascii: "a") && lower <= UInt8(ascii: "z")
+        }
+
+        private func isTagStart(at nameStart: Int) -> Bool {
+            if isASCIILetter(input[nameStart]) { return true }
+            if input[nameStart] == UInt8(ascii: "/"), nameStart + 1 < input.count {
+                return isASCIILetter(input[nameStart + 1])
+            }
+            return false
+        }
+
+        /// Scans for the tag-closing `>` while skipping `>` inside `"..."` and
+        /// `'...'` attribute values. Lazily memoizes failed `(offset, quoteState)`
+        /// paths so adversarial unclosed tags stay O(N).
+        private mutating func findQuotedTagEnd(from start: Int) -> Int? {
+            guard !missingTagEnd else { return nil }
+            if !failedTagStates.isEmpty, (failedTagStates[start] & 1) != 0 {
+                return nil
+            }
+            let lastDouble = resolvedLastDoubleQuote()
+            let lastSingle = resolvedLastSingleQuote()
+            var cursor = start
+            var quote: UInt8 = 0
+            while cursor < input.count {
+                let bit: UInt8 = quote == 0 ? 1 : (quote == UInt8(ascii: "\"") ? 2 : 4)
+                if !failedTagStates.isEmpty, (failedTagStates[cursor] & bit) != 0 {
+                    break
+                }
+                let byte = input[cursor]
+                if quote == 0 {
+                    if byte == UInt8(ascii: ">") {
+                        return cursor
+                    }
+                    if byte == UInt8(ascii: "\""), cursor < lastDouble {
+                        quote = byte
+                    } else if byte == UInt8(ascii: "'"), cursor < lastSingle {
+                        quote = byte
+                    }
+                } else if byte == quote {
+                    quote = 0
+                }
+                cursor += 1
+            }
+            if failedTagStates.isEmpty {
+                failedTagStates = [UInt8](repeating: 0, count: input.count)
+            }
+            let stopCursor = cursor
+            cursor = start
+            quote = 0
+            while cursor < stopCursor {
+                let bit: UInt8 = quote == 0 ? 1 : (quote == UInt8(ascii: "\"") ? 2 : 4)
+                failedTagStates[cursor] |= bit
+                let byte = input[cursor]
+                if quote == 0 {
+                    if byte == UInt8(ascii: "\""), cursor < lastDouble {
+                        quote = byte
+                    } else if byte == UInt8(ascii: "'"), cursor < lastSingle {
+                        quote = byte
+                    }
+                } else if byte == quote {
+                    quote = 0
+                }
+                cursor += 1
+            }
+            return nil
+        }
+
+        private mutating func resolvedLastDoubleQuote() -> Int {
+            if let cached = lastDoubleQuoteIndex { return cached }
+            let found = lastIndex(of: UInt8(ascii: "\""))
+            lastDoubleQuoteIndex = found
+            return found
+        }
+
+        private mutating func resolvedLastSingleQuote() -> Int {
+            if let cached = lastSingleQuoteIndex { return cached }
+            let found = lastIndex(of: UInt8(ascii: "'"))
+            lastSingleQuoteIndex = found
+            return found
+        }
+
+        private func lastIndex(of target: UInt8) -> Int {
+            var index = input.count - 1
+            while index >= 0 {
+                if input[index] == target { return index }
+                index -= 1
+            }
+            return -1
         }
 
         private static let lineBreakingClosingTags: Set<String> = [

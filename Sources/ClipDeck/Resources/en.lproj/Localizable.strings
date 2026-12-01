@@ -24,7 +24,6 @@
 "复制为纯文本" = "Copy as Plain Text";
 "一次复制 · %lld 项" = "One copy · %lld items";
 "第 %lld 项" = "Item %lld";
-"查看完整内容" = "View full content";
 "查看详情：%@" = "View details: %@";
 "暂停记录" = "Pause Capture";
 "开始记录" = "Start Capture";
@@ -111,15 +110,10 @@
 /* Menu bar */
 "最近剪贴板" = "Recent Clipboard";
 "记录" = "Capture";
-"关闭后暂停记录新内容" = "Turn off to pause capturing new content";
-"打开后开始记录新内容" = "Turn on to start capturing new content";
-"全局快捷键不可用" = "Global shortcut unavailable";
 "全局快捷键：%@" = "Global shortcut: %@";
 "复制文字、图片或文件后会显示在这里。" = "Copied text, images, and files will appear here.";
 "开启“记录”后开始保存新的内容。" = "Turn on Capture to start saving new content.";
 "暂无剪贴板历史" = "No clipboard history";
-"复制到系统剪贴板" = "Copy to the system clipboard";
-"最近八条剪贴板历史" = "Eight most recent clipboard history items";
 "打开历史" = "Open History";
 "打开可搜索的完整历史窗口" = "Open the full searchable history window";
 "设置…" = "Settings…";
@@ -175,7 +169,11 @@
 "图片尺寸超过 1600 万像素，未记录。" = "Images larger than 16 megapixels are not captured.";
 "图片无法生成通用剪贴板格式，未记录。" = "The image could not be converted to a broadly compatible clipboard format, so it was not captured.";
 "检测到图片，但格式无法解析。" = "An image was detected, but its format could not be decoded.";
-"系统已禁止 ClipDeck 读取剪贴板。请在“系统设置 > 隐私与安全性 > 剪贴板”中允许它。" = "macOS has blocked ClipDeck from reading the clipboard. Allow it in System Settings > Privacy & Security > Clipboard.";
+
+/* Paste from Other Apps (macOS 15.4+) */
+"系统已禁止 ClipDeck 读取其他 App 复制的内容。请在“系统设置 > 隐私与安全性 > 从其他App粘贴”中允许 ClipDeck。" = "macOS is blocking ClipDeck from reading what other apps copy. Allow ClipDeck in System Settings > Privacy & Security > Paste from Other Apps.";
+"macOS 会在每次记录前询问是否允许。要自动记录，请在“系统设置 > 隐私与安全性 > 从其他App粘贴”中允许 ClipDeck。" = "macOS asks before each capture. To record automatically, allow ClipDeck in System Settings > Privacy & Security > Paste from Other Apps.";
+"未能读取这次复制的内容，可能是 macOS 询问时没有允许，本次未记录。" = "This copy could not be read, possibly because it was not allowed when macOS asked, so it was not captured.";
 
 /* Login item migration */
 "旧版启动项" = "legacy login item";
@@ -208,7 +206,6 @@
 "昨天 %@" = "Yesterday %@";
 "文件所在位置暂时没有响应，未更改系统剪贴板。" = "The files' location is not responding. The system clipboard was not changed.";
 "全局快捷键" = "Global Shortcut";
-"全局快捷键已关闭" = "Global shortcut off";
 "%@ · 全局快捷键已关闭" = "%@ · Global shortcut off";
 "无法启用全局快捷键 %@（错误码 %d）。它可能已被其他应用占用，请在设置中更换。" = "Could not enable the global shortcut %@ (error %d). Another app may be using it; choose a different shortcut in Settings.";
 "更换快捷键…" = "Change Shortcut…";
@@ -235,3 +232,23 @@
 "未安装" = "Not installed";
 "不再忽略" = "Stop Ignoring";
 "不再忽略 %@" = "Stop ignoring %@";
+
+/* Filters, pinning, and content inspection */
+"全部" = "All";
+"链接" = "Links";
+"颜色" = "Color";
+"分类筛选" = "Category filter";
+"匹配 %lld / %lld 条" = "Matching %lld of %lld items";
+"置顶" = "Pin";
+"已置顶" = "Pinned";
+"，已置顶" = ", pinned";
+"取消置顶" = "Unpin";
+"已取消置顶" = "Unpinned";
+"置顶此条历史（⌘P）" = "Pin this item (⌘P)";
+"取消置顶（⌘P）" = "Unpin this item (⌘P)";
+"打开链接" = "Open Link";
+"在访达中显示" = "Reveal in Finder";
+"%lld 字符" = "%lld chars";
+"%lld 行" = "%lld lines";
+"等宽字体" = "Monospaced";
+"切换等宽代码字体显示" = "Toggle monospaced code font";

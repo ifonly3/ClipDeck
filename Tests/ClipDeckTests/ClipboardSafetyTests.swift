@@ -6,6 +6,7 @@ import Testing
 @Test @MainActor
 func monitoringReadsWithoutChangingTheSystemClipboard() throws {
     let pasteboard = safetyTestPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try safetyTestDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
@@ -13,7 +14,8 @@ func monitoringReadsWithoutChangingTheSystemClipboard() throws {
         startsMonitoring: false,
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
-        monitoringDefaultsKey: "monitoring"
+        monitoringDefaultsKey: "monitoring",
+        frontmostApplicationIdentifier: { nil }
     )
 
     let currentText = "This must remain on the clipboard"
@@ -31,6 +33,7 @@ func monitoringReadsWithoutChangingTheSystemClipboard() throws {
 @Test @MainActor
 func clearingHistoryDoesNotClearTheSystemClipboard() throws {
     let pasteboard = safetyTestPasteboard()
+    defer { pasteboard.releaseGlobally() }
     let defaults = try safetyTestDefaults()
     defer { defaults.defaults.removePersistentDomain(forName: defaults.suiteName) }
     let store = ClipboardStore(
@@ -38,7 +41,8 @@ func clearingHistoryDoesNotClearTheSystemClipboard() throws {
         startsMonitoring: false,
         performsLegacyCleanup: false,
         userDefaults: defaults.defaults,
-        monitoringDefaultsKey: "monitoring"
+        monitoringDefaultsKey: "monitoring",
+        frontmostApplicationIdentifier: { nil }
     )
 
     pasteboard.clearContents()

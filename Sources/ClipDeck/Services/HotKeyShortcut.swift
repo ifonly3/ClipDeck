@@ -48,7 +48,14 @@ struct HotKeyShortcut: Codable, Equatable, Sendable {
         if let error = validate(keyCode: keyCode, carbonModifiers: modifiers) {
             return .failure(error)
         }
-        guard let label = keyLabel(keyCode: keyCode, characters: event.charactersIgnoringModifiers) else {
+        guard event.type == .keyDown || event.type == .keyUp else {
+            return .failure(.unsupportedKey)
+        }
+        let unmodifiedCharacters = event.characters(byApplyingModifiers: [])
+            .flatMap { $0.isEmpty ? nil : $0 }
+            ?? event.charactersIgnoringModifiers
+        guard let label = keyLabel(keyCode: keyCode, characters: unmodifiedCharacters)
+            ?? keyLabel(keyCode: keyCode, characters: event.charactersIgnoringModifiers) else {
             return .failure(.unsupportedKey)
         }
         return .success(HotKeyShortcut(keyCode: keyCode, carbonModifiers: modifiers, keyLabel: label))

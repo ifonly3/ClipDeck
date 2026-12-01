@@ -13,13 +13,24 @@ enum L10n {
             return packagedBundle
         }
 
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            return .main
+        }
+
         return .module
     }()
 
     static func string(_ key: String, _ arguments: CVarArg...) -> String {
-        localizedString(
+        let bundle: Bundle
+        if let preferred = Locale.preferredLanguages.first {
+            let resourceName = usesSimplifiedChinese(preferred) ? "zh-Hans" : "en"
+            bundle = localizationBundle(named: resourceName, in: runtimeBundle) ?? runtimeBundle
+        } else {
+            bundle = runtimeBundle
+        }
+        return localizedString(
             key,
-            bundle: runtimeBundle,
+            bundle: bundle,
             locale: .current,
             arguments: arguments
         )
@@ -32,14 +43,7 @@ enum L10n {
         localeIdentifier: String,
         _ arguments: CVarArg...
     ) -> String {
-        let normalizedIdentifier = localeIdentifier
-            .replacingOccurrences(of: "_", with: "-")
-            .lowercased()
-        let usesSimplifiedChinese = normalizedIdentifier == "zh-hans"
-            || normalizedIdentifier.hasPrefix("zh-hans-")
-            || normalizedIdentifier == "zh-cn"
-            || normalizedIdentifier.hasPrefix("zh-cn-")
-        let resourceName = usesSimplifiedChinese ? "zh-Hans" : "en"
+        let resourceName = usesSimplifiedChinese(localeIdentifier) ? "zh-Hans" : "en"
         guard let localizationBundle = localizationBundle(
             named: resourceName,
             in: runtimeBundle
@@ -58,6 +62,18 @@ enum L10n {
             locale: Locale(identifier: localeIdentifier),
             arguments: arguments
         )
+    }
+
+    private static func usesSimplifiedChinese(_ localeIdentifier: String) -> Bool {
+        let normalizedIdentifier = localeIdentifier
+            .replacingOccurrences(of: "_", with: "-")
+            .lowercased()
+        return normalizedIdentifier == "zh-hans"
+            || normalizedIdentifier.hasPrefix("zh-hans-")
+            || normalizedIdentifier == "zh-cn"
+            || normalizedIdentifier.hasPrefix("zh-cn-")
+            || normalizedIdentifier == "zh-sg"
+            || normalizedIdentifier.hasPrefix("zh-sg-")
     }
 
     /// Older SwiftPM toolchains lowercase `.lproj` folders (`zh-hans`) while
